@@ -1,0 +1,87 @@
+#include "dac8562.h"
+
+#include "driver/spi_master.h"
+#include "esp_rom_sys.h"
+
+enum {
+    DAC_MOSI_GPIO = 4,
+    DAC_SCLK_GPIO = 5,
+    DAC_SYNC_GPIO = 6,
+    DAC_RESET = 0x28,
+    DAC_ENABLE_REFERENCE = 0x38,
+    DAC_BUFFER_X = 0x00,
+    DAC_WRITE_Y_UPDATE_BOTH = 0x11,
+};
+
+static spi_device_handle_t dac;
+
+static esp_err_t dac_write(uint8_t command, uint16_t value)
+{
+    // SYNC 由硬件片选驱动，每条命令独立占 24 个时钟。
+    spi_transaction_t transaction = {
+        .flags = SPI_TRANS_USE_TXDATA,
+        .length = 24,
+        .tx_data = { command, value >> 8, value & 0xff },
+    };
+    return spi_device_polling_transmit(dac, &transaction);
+}
+
+esp_err_t dac8562_write_xy(uint16_t x, uint16_t y)
+{
+    esp_err_t err = dac_write(DAC_BUFFER_X, x);
+    if (err != ESP_OK) {
+        return err;
+    }
+    // 原板 R10 将 LDAC 拉高，输入缓存不会因外部 LDAC 提前提交。
+    // DAC 要求帧间 SYNC 为高至少 80 ns。1 µs 留出余量，
+    // 第二帧最后一个下降沿同时提交已经缓存的 X 和新写入的 Y。
+    esp_rom_delay_us(1);
+    return dac_write(DAC_WRITE_Y_UPDATE_BOTH, y);
+}
+
+esp_err_t dac8562_init(int *actual_clock_khz)
+{
+    const spi_bus_config_t bus = {
+        .mosi_io_num = DAC_MOSI_GPIO,
+        .miso_io_num = -1,
+        .sclk_io_num = DAC_SCLK_GPIO,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .data4_io_num = -1,
+        .data5_io_num = -1,
+        .data6_io_num = -1,
+        .data7_io_num = -1,
+        .max_transfer_sz = 4,
+    };
+    const spi_device_interface_config_t device = {
+        .clock_speed_hz = DAC8562_SPI_HZ,
+        .mode = 1,
+        .spics_io_num = DAC_SYNC_GPIO,
+        .queue_size = 1,
+        .cs_ena_posttrans = 1,
+    };
+    esp_err_t err = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_DISABLED);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = spi_bus_add_device(SPI2_HOST, &device, &dac);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = spi_device_get_actual_freq(dac, actual_clock_khz);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = dac_write(DAC_RESET, 0x0001);
+    if (err != ESP_OK) {
+        return err;
+    }
+    esp_rom_delay_us(1);
+    err = dac_write(DAC_ENABLE_REFERENCE, 0x0001);
+    if (err != ESP_OK) {
+        return err;
+    }
+    // DAC 芯片复位输出零码。内部参考稳定后，成对写入中点码。
+    esp_rom_delay_us(1000);
+    return dac8562_write_xy(DAC8562_CENTER_CODE, DAC8562_CENTER_CODE);
+}
