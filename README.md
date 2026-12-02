@@ -13,7 +13,7 @@ idf.py -B build-idf -p <BOOT_PORT> flash
 
 首次构建会从组件仓库获取 `dependencies.lock` 指定的 TinyUSB 依赖。若组件管理器的默认缓存目录不可写，可将 `IDF_COMPONENT_CACHE_PATH` 指向有写权限的目录后再构建。
 
-烧录端口和应用 CDC 端口可能不同。应用运行后占用原生 USB PHY。若应用 CDC 不能用于烧录，可按住 BOOT（GPIO0）复位进入 ROM 下载模式，再使用下载端口。诊断输出走 UART0（115200），坐标进入 USB CDC；CDC 的 921600 参数不限制 USB 线路速率。
+烧录端口和应用 CDC 端口可能不同。应用运行后占用原生 USB PHY。若应用 CDC 不能用于烧录，可按住 BOOT（GPIO0）复位进入 ROM 下载模式，再使用下载端口。诊断输出走 UART0（GPIO8 TX、GPIO9 RX，115200 8N1）。用 3.3 V USB 转串口模块接 GPIO8 → 模块 RX、GND → GND 就能收日志，模块 TX 可选接 GPIO9。坐标进入 USB CDC；CDC 的 921600 参数不限制 USB 线路速率。
 
 如果 OpenOCD 提示 `esp_usb_jtag: device not found`，先结束调试会话。应用 CDC 和 USB Serial/JTAG 共用 USB PHY，应用运行时会重新枚举成 CDC 设备。用 BOOT + RESET 进入 ROM 下载模式，在 VS Code 选择重新枚举的下载端口，并使用 `ESP-IDF: Flash (UART)` 或上面的 `idf.py` 命令。Windows 上不要把应用 CDC 的端口号直接当作下载端口。
 
@@ -29,14 +29,14 @@ Core 1 的 DAC 输出任务由每 40 µs 的 GPTimer 事件唤醒。DAC 在每�
 
 用示波器同时观测 SCLK、SYNC、VOUTA 和 VOUTB。DAC 侧确认 SCLK 约 40 MHz，每个命令为 24 位，帧间 SYNC 至少保持 80 ns 高电平，并且第一帧期间 A 不变，第二帧两路一起开始变化。
 
-空载测至少 60 秒，再从应用 CDC 端口注入 200,000 B/s，每秒 25,000 个 8 字节单点帧：
+先空载测至少 60 秒，检查无看门狗报警。中心或单点保持时，DAC 维持已锁存的电压，`held` 增加而 `writes` 可以是 0。再发一个多点轨迹（例如 `FF FF 00 04 7C 00 7C 00 84 00 7C 00 84 00 84 00 7C 00 84 00`），测实际逐点 SPI 提交的周期和漏拍。最后从应用 CDC 端口注入 200,000 B/s，每秒 25,000 个 8 字节单点帧，单独测接收压力：
 
 ```text
 python -m pip install pyserial
 python tools/usb_load.py COM9 --seconds 60
 ```
 
-工具按批发送，测持续负载而不模拟逐点准时送达。UART0 每 5 秒输出 RX 吞吐、收帧和替换计数、漏拍、截止时间超限、SPI 错误、周期最大值、周期偏差 P99，以及帧接收到首次提交的延迟 P50/P99/最大值。延迟分位只包含实际提交的帧，统计分箱末桶代表 1023 µs 及以上；最大值单独保留。软件提交时间戳在 SPI 调用完成后记录，线路上的确切时刻以示波器为准。
+工具按批发送，测持续负载而不模拟逐点准时送达。UART0 每 5 秒输出 RX 吞吐、收帧和替换计数、漏拍、截止时间超限、SPI 错误、过载恢复次数（`recoveries`）、其中因 IDLE1 未调度而让出的次数（`idle_yields`）、多点扫描的周期最大值、周期偏差 P99，以及帧接收到首次提交的延迟 P50/P99/最大值。延迟分位只包含实际提交的帧，统计分箱末桶代表 1023 µs 及以上；最大值单独保留。软件提交时间戳在 SPI 调用完成后记录，线路上的确切时刻以示波器为准。
 
 验收目标为 40 µs 标称周期、P99 绝对偏差不超过 2 µs、零漏拍。以连续稳定窗口评价 USB 满载。主机解析测试可用标准 C 编译器独立运行：
 

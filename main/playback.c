@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "esp_freertos_hooks.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
@@ -19,6 +20,9 @@ enum {
     FRAME_SLOTS = 3,
     CACHE_POINTS = 32,
     PERIOD_US = 40,
+    OVERLOAD_WINDOW_US = 20000,
+    MAX_LATE_IN_WINDOW = 128,
+    MAX_IDLE_GAP_US = 250000,
     REPORT_US = 5000000,
     JITTER_BINS = 256,
     LATENCY_BINS = 1024,
@@ -34,10 +38,13 @@ typedef struct {
     uint32_t jitter[JITTER_BINS];
     uint32_t latency[LATENCY_BINS];
     uint32_t writes;
+    uint32_t held;
     uint32_t missed;
     uint32_t max_missed_burst;
     uint32_t deadline;
     uint32_t spi_errors;
+    uint32_t recoveries;
+    uint32_t idle_yields;
     uint32_t max_period_us;
     uint32_t max_completion_us;
     uint32_t max_latency_us;
@@ -55,6 +62,8 @@ static QueueHandle_t stats_ready, stats_free;
 static output_stats_t stats_storage[2];
 static portMUX_TYPE tick_lock = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t last_alarm_us;
+static volatile uint32_t alarm_sequence;
+static volatile uint32_t idle1_sequence;
 static galvo_point_t point_cache[CACHE_POINTS];
 
 static uint32_t time_us(void)
@@ -120,9 +129,16 @@ static bool IRAM_ATTR on_alarm(gptimer_handle_t timer,
     (void)event;
     // 只记时间并唤醒任务，SPI 和 PSRAM 工作均在任务中执行。
     last_alarm_us = (uint32_t)esp_timer_get_time();
+    ++alarm_sequence;
     BaseType_t wake = pdFALSE;
     vTaskNotifyGiveFromISR((TaskHandle_t)arg, &wake);
     return wake == pdTRUE;
+}
+
+static bool idle1_hook(void)
+{
+    ++idle1_sequence;
+    return true;
 }
 
 static esp_err_t start_timer(void)
@@ -199,11 +215,13 @@ static void report_task(void *arg)
         const uint32_t replaced = atomic_load_explicit(&replaced_frames, memory_order_relaxed);
         const uint32_t rx_per_sec = (uint64_t)(bytes - last_bytes) * 1000000 / stats->window_us;
         ESP_LOGI(TAG, "RX=%" PRIu32 " B/s frames=%" PRIu32 " replaced=%" PRIu32
-                 " writes=%" PRIu32 " missed=%" PRIu32 " max_burst=%" PRIu32
-                 " deadline=%" PRIu32 " spi_errors=%" PRIu32,
+                 " writes=%" PRIu32 " held=%" PRIu32
+                 " missed=%" PRIu32 " max_burst=%" PRIu32
+                 " deadline=%" PRIu32 " spi_errors=%" PRIu32
+                 " recoveries=%" PRIu32 " idle_yields=%" PRIu32,
                  rx_per_sec, frames - last_frames, replaced - last_replaced,
-                 stats->writes, stats->missed, stats->max_missed_burst,
-                 stats->deadline, stats->spi_errors);
+                 stats->writes, stats->held, stats->missed, stats->max_missed_burst,
+                 stats->deadline, stats->spi_errors, stats->recoveries, stats->idle_yields);
         ESP_LOGI(TAG, "period max=%" PRIu32 " us, |period-40| P99=%u us,"
                  " alarm-to-submit max=%" PRIu32 " us,"
                  " RX-to-submit P50/P99/max=%u/%u/%" PRIu32 " us",
@@ -226,7 +244,16 @@ static void output_task(void *arg)
     esp_err_t err = dac8562_init(&actual_khz);
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "DAC initialized at center; SCLK=%d kHz", actual_khz);
-        err = start_timer();
+        err = esp_register_freertos_idle_hook_for_cpu(idle1_hook, xPortGetCoreID());
+        if (err == ESP_OK) {
+            err = start_timer();
+            if (err != ESP_OK) {
+                esp_deregister_freertos_idle_hook_for_cpu(idle1_hook, xPortGetCoreID());
+            }
+        }
+        if (err != ESP_OK) {
+            dac8562_release_bus();
+        }
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "DAC output unavailable: %s", esp_err_to_name(err));
@@ -237,20 +264,31 @@ static void output_task(void *arg)
     bool healthy = true;
 
     track_frame_t frame = {0};
+    galvo_point_t last_point = { DAC8562_CENTER_CODE, DAC8562_CENTER_CODE };
+    bool last_point_valid = true;
     uint16_t point_index = 0, cache_start = 0, cached = 0;
     bool first_point = false;
-    uint32_t previous_alarm = 0, previous_submit = 0;
+    uint32_t previous_alarm = 0, previous_submit = 0, seen_alarm = 0;
+    uint32_t overload_start = time_us(), late_in_window = 0;
     bool have_alarm = false, have_submit = false;
     uint32_t window_start = time_us();
+    uint32_t last_idle_us = window_start;
+    uint32_t seen_idle = idle1_sequence;
     output_stats_t *stats = &stats_storage[0];
 
     for (;;) {
-        ulTaskNotifyTake(pdFALSE, portMAX_DELAY);
-        // 定时器中断在同一核，关中断后一起取剩余计数和最新时刻。
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        // 通知只负责唤醒。定时器与任务在同一核，锁内取一致的序号和时间。
+        // 若中断恰在唤醒和取样之间到达，下次唤醒会跳过重复序号。
         portENTER_CRITICAL(&tick_lock);
-        const uint32_t ticks = 1 + ulTaskNotifyTake(pdTRUE, 0);
+        const uint32_t current_alarm = alarm_sequence;
         const uint32_t alarm = last_alarm_us;
         portEXIT_CRITICAL(&tick_lock);
+        const uint32_t ticks = current_alarm - seen_alarm;
+        if (ticks == 0) {
+            continue;
+        }
+        seen_alarm = current_alarm;
 
         uint32_t missed = ticks - 1;
         if (have_alarm) {
@@ -267,7 +305,11 @@ static void output_task(void *arg)
         previous_alarm = alarm;
         have_alarm = true;
 
+        const bool was_scanning = frame.count > 1;
         if (take_pending(&frame)) {
+            if (was_scanning != (frame.count > 1)) {
+                have_submit = false;
+            }
             point_index = 0;
             cached = 0;
             first_point = true;
@@ -284,28 +326,39 @@ static void output_task(void *arg)
             }
             point = point_cache[point_index - cache_start];
         }
-        err = dac8562_write_xy(point.x, point.y);
+        // DAC 保持已锁存的电压，回中和单点停留不必反复发送同一组 SPI 帧。
+        // 多点扫描仍逐拍发送，即使相邻点相同也保留原有的停留时序。
+        const bool write_dac = frame.count > 1 || !last_point_valid ||
+            point.x != last_point.x || point.y != last_point.y;
+        err = write_dac ? dac8562_write_xy(point.x, point.y) : ESP_OK;
         const uint32_t submit = time_us();
+        const uint32_t completion = submit - alarm;
         if (err != ESP_OK) {
+            last_point_valid = false;
             ++stats->spi_errors;
             if (healthy) {
                 laser_ctrl_set_ready(false);
                 healthy = false;
             }
         } else {
-            if (!healthy) {
+            if (!healthy && missed == 0 && completion < PERIOD_US) {
                 laser_ctrl_set_ready(true);
                 healthy = true;
             }
-            ++stats->writes;
-            const uint32_t completion = submit - alarm;
+            if (write_dac) {
+                last_point = point;
+                last_point_valid = true;
+                ++stats->writes;
+            } else {
+                ++stats->held;
+            }
             if (completion > stats->max_completion_us) {
                 stats->max_completion_us = completion;
             }
             if (completion >= PERIOD_US) {
                 ++stats->deadline;
             }
-            if (have_submit) {
+            if (frame.count > 1 && have_submit) {
                 const uint32_t period = submit - previous_submit;
                 const uint32_t deviation = period >= PERIOD_US
                     ? period - PERIOD_US : PERIOD_US - period;
@@ -314,8 +367,10 @@ static void output_task(void *arg)
                     stats->max_period_us = period;
                 }
             }
-            previous_submit = submit;
-            have_submit = true;
+            if (frame.count > 1) {
+                previous_submit = submit;
+                have_submit = true;
+            }
             if (first_point) {
                 const uint32_t latency = submit - frame.received_us;
                 increment_bin(stats->latency, LATENCY_BINS, latency);
@@ -327,6 +382,37 @@ static void output_task(void *arg)
             if (frame.count > 0 && ++point_index == frame.count) {
                 point_index = 0;
             }
+        }
+
+        if (submit - overload_start >= OVERLOAD_WINDOW_US) {
+            overload_start = submit;
+            late_in_window = 0;
+        }
+        if (missed > 0 || completion >= PERIOD_US || err != ESP_OK) {
+            ++late_in_window;
+        }
+        const uint32_t idle = idle1_sequence;
+        if (seen_idle != idle) {
+            seen_idle = idle;
+            last_idle_us = submit;
+        }
+        const bool idle_starved = submit - last_idle_us >= MAX_IDLE_GAP_US;
+        if (late_in_window >= MAX_LATE_IN_WINDOW || idle_starved) {
+            // 持续过载时主动阻塞，避免高优先级任务一直就绪饿死 IDLE1。
+            // 此分支只处理异常，正常输出没有额外延时。看门狗继续启用。
+            ++stats->recoveries;
+            if (idle_starved) {
+                ++stats->idle_yields;
+            }
+            late_in_window = 0;
+            overload_start = submit;
+            if (healthy) {
+                laser_ctrl_set_ready(false);
+                healthy = false;
+            }
+            // 等至少一个完整的 RTOS tick，让 IDLE1 真正得到执行机会。
+            vTaskDelay(2);
+            last_idle_us = time_us();
         }
 
         if (submit - window_start >= REPORT_US) {

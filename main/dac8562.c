@@ -64,24 +64,48 @@ esp_err_t dac8562_init(int *actual_clock_khz)
     if (err != ESP_OK) {
         return err;
     }
+
     err = spi_bus_add_device(SPI2_HOST, &device, &dac);
     if (err != ESP_OK) {
+        spi_bus_free(SPI2_HOST);
         return err;
     }
     err = spi_device_get_actual_freq(dac, actual_clock_khz);
     if (err != ESP_OK) {
-        return err;
+        goto remove_device;
+    }
+    // SPI2 只给 DAC 使用，输出任务一次取得总线，之后每个 XY 点的
+    // 两条轮询事务都不再各自获取和释放 FreeRTOS 总线信号量。
+    err = spi_device_acquire_bus(dac, portMAX_DELAY);
+    if (err != ESP_OK) {
+        goto remove_device;
     }
     err = dac_write(DAC_RESET, 0x0001);
-    if (err != ESP_OK) {
-        return err;
+    if (err == ESP_OK) {
+        esp_rom_delay_us(1);
+        err = dac_write(DAC_ENABLE_REFERENCE, 0x0001);
     }
-    esp_rom_delay_us(1);
-    err = dac_write(DAC_ENABLE_REFERENCE, 0x0001);
-    if (err != ESP_OK) {
-        return err;
+    if (err == ESP_OK) {
+        // DAC 复位输出零码，内部参考稳定后成对写入中点码。
+        esp_rom_delay_us(1000);
+        err = dac8562_write_xy(DAC8562_CENTER_CODE, DAC8562_CENTER_CODE);
     }
-    // DAC 芯片复位输出零码。内部参考稳定后，成对写入中点码。
-    esp_rom_delay_us(1000);
-    return dac8562_write_xy(DAC8562_CENTER_CODE, DAC8562_CENTER_CODE);
+    if (err == ESP_OK) {
+        return ESP_OK;
+    }
+    spi_device_release_bus(dac);
+
+remove_device:
+    spi_bus_remove_device(dac);
+    spi_bus_free(SPI2_HOST);
+    dac = NULL;
+    return err;
+}
+
+void dac8562_release_bus(void)
+{
+    spi_device_release_bus(dac);
+    spi_bus_remove_device(dac);
+    spi_bus_free(SPI2_HOST);
+    dac = NULL;
 }
