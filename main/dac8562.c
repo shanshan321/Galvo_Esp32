@@ -1,8 +1,19 @@
+/**
+ * @file dac8562.c
+ * @author Shine (2411618674@qq.com)
+ * @brief 
+ * @version 0.1
+ * @date 2026-12-06
+ * 
+ * @copyright Copyright (c) 2026
+ * 
+ */
 #include "dac8562.h"
 
 #include "driver/spi_master.h"
 #include "esp_rom_sys.h"
 
+//SPI引脚定义
 enum {
     DAC_MOSI_GPIO = 4,
     DAC_SCLK_GPIO = 5,
@@ -15,6 +26,13 @@ enum {
 
 static spi_device_handle_t dac;
 
+/**
+ * @brief SPI发送数据
+ * 
+ * @param command 
+ * @param value 
+ * @return esp_err_t 
+ */
 static esp_err_t dac_write(uint8_t command, uint16_t value)
 {
     // SYNC 由硬件片选驱动，每条命令独立占 24 个时钟。
@@ -26,6 +44,13 @@ static esp_err_t dac_write(uint8_t command, uint16_t value)
     return spi_device_polling_transmit(dac, &transaction);
 }
 
+/**
+ * @brief DACxy双通道输出
+ * 
+ * @param x 
+ * @param y 
+ * @return esp_err_t 
+ */
 esp_err_t dac8562_write_xy(uint16_t x, uint16_t y)
 {
     esp_err_t err = dac_write(DAC_BUFFER_X, x);
@@ -39,6 +64,13 @@ esp_err_t dac8562_write_xy(uint16_t x, uint16_t y)
     return dac_write(DAC_WRITE_Y_UPDATE_BOTH, y);
 }
 
+/**
+ * @brief DAC初始化
+ * 
+ * @param actual_clock_khz 
+ * @note 只能由 DAC 输出任务调用，初始化结束时完成两路回中。
+ * @return esp_err_t 
+ */
 esp_err_t dac8562_init(int *actual_clock_khz)
 {
     const spi_bus_config_t bus = {
@@ -53,6 +85,7 @@ esp_err_t dac8562_init(int *actual_clock_khz)
         .data7_io_num = -1,
         .max_transfer_sz = 4,
     };
+
     const spi_device_interface_config_t device = {
         .clock_speed_hz = DAC8562_SPI_HZ,
         .mode = 1,
@@ -60,6 +93,7 @@ esp_err_t dac8562_init(int *actual_clock_khz)
         .queue_size = 1,
         .cs_ena_posttrans = 1,
     };
+
     esp_err_t err = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_DISABLED);
     if (err != ESP_OK) {
         return err;
@@ -70,10 +104,12 @@ esp_err_t dac8562_init(int *actual_clock_khz)
         spi_bus_free(SPI2_HOST);
         return err;
     }
+
     err = spi_device_get_actual_freq(dac, actual_clock_khz);
     if (err != ESP_OK) {
         goto remove_device;
     }
+    
     // SPI2 只给 DAC 使用，输出任务一次取得总线，之后每个 XY 点的
     // 两条轮询事务都不再各自获取和释放 FreeRTOS 总线信号量。
     err = spi_device_acquire_bus(dac, portMAX_DELAY);
@@ -101,7 +137,10 @@ remove_device:
     dac = NULL;
     return err;
 }
-
+/**
+ * @brief 释放总线
+ * 
+ */
 void dac8562_release_bus(void)
 {
     spi_device_release_bus(dac);

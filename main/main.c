@@ -63,18 +63,26 @@ static void usb_event(tinyusb_event_t *event, void *arg)
 
 void app_main(void)
 {
+    //初始化激光器
     ESP_ERROR_CHECK(laser_ctrl_init());
+    //初始化DAC
     ESP_ERROR_CHECK(playback_start());
+
     clear_partial_frame();
 
     tinyusb_config_t usb = TINYUSB_DEFAULT_CONFIG(usb_event);
+    
     usb.task.xCoreID = 0;
+
     ESP_ERROR_CHECK(tinyusb_driver_install(&usb));
+
     const tinyusb_config_cdcacm_t cdc = {
         .cdc_port = TINYUSB_CDC_ACM_0,
         .callback_rx = cdc_rx,
         .callback_line_state_changed = cdc_line_state,
     };
+
     ESP_ERROR_CHECK(tinyusb_cdcacm_init(&cdc));
+
     ESP_LOGI("galvo", "Native USB CDC ready; logs on UART0");
 }
