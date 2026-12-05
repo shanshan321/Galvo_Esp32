@@ -33,10 +33,12 @@ static void cdc_rx(int port, cdcacm_event_t *event)
         last_rx_us = now;
         playback_record_rx(received);
         for (size_t i = 0; i < received; ++i) {
-            const uint16_t count = frame_parser_byte(&parser, rx_data[i]);
-            if (count > 0) {
+            const uint16_t result = frame_parser_byte(&parser, rx_data[i]);
+            if (result == FRAME_LASER_ON || result == FRAME_LASER_OFF) {
+                laser_ctrl_apply_command(result == FRAME_LASER_ON);
+            } else if (result > 0) {
                 galvo_point_t *next =
-                    playback_publish(count, (uint32_t)esp_timer_get_time());
+                    playback_publish(result, (uint32_t)esp_timer_get_time());
                 frame_parser_reset(&parser, next);
             }
         }

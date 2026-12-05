@@ -48,7 +48,50 @@ int verify_frames(void)
     return 0;
 }
 
+static int verify_laser_commands(void)
+{
+    frame_parser_t parser;
+    const uint8_t on[] = { 0xff, 0xff, 0, 0, 0x4c, 0x53, 0xa5, 0x5a };
+    const uint8_t off[] = { 0xff, 0xff, 0, 0, 0x4c, 0x53, 0x5a, 0xa5 };
+    const uint8_t bad_check[] = { 0xff, 0xff, 0, 0, 0x4c, 0x53, 0xa5, 0x5b };
+    const uint8_t bad_opcode[] = { 0xff, 0xff, 0, 0, 0x4c, 0x53, 0x11, 0xee };
+    const uint8_t coordinates[] = { 0xff, 0xff, 0, 2 };
+    frame_parser_reset(&parser, points);
+
+    // 命令可分段接收，只有最后一字节校验通过才产生事件。
+    for (size_t i = 0; i + 1 < sizeof(on); ++i) {
+        CHECK(frame_parser_byte(&parser, on[i]) == 0);
+    }
+    CHECK(frame_parser_byte(&parser, on[sizeof(on) - 1]) == FRAME_LASER_ON);
+    CHECK(feed(&parser, off, sizeof(off)) == FRAME_LASER_OFF);
+    for (size_t i = 0; i < sizeof(bad_check); ++i) {
+        CHECK(frame_parser_byte(&parser, bad_check[i]) == 0);
+    }
+    for (size_t i = 0; i < sizeof(bad_opcode); ++i) {
+        CHECK(frame_parser_byte(&parser, bad_opcode[i]) == 0);
+    }
+
+    CHECK(feed(&parser, on, sizeof(on) - 1) == 0);
+    frame_parser_reset(&parser, points);
+    CHECK(frame_parser_byte(&parser, on[sizeof(on) - 1]) == 0);
+
+    // 激光命令字节出现在坐标负载中时，只作为 XY 数据处理。
+    CHECK(feed(&parser, coordinates, sizeof(coordinates)) == 0);
+    for (size_t i = 0; i < sizeof(on); ++i) {
+        CHECK(frame_parser_byte(&parser, on[i]) == (i + 1 == sizeof(on) ? 2 : 0));
+    }
+    CHECK(points[0].x == 0xffff && points[0].y == 0);
+    CHECK(points[1].x == 0x4c53 && points[1].y == 0xa55a);
+    CHECK(feed(&parser, off, sizeof(off)) == FRAME_LASER_OFF);
+
+    // 遇到下一条帧头时，从未完成的命令中重新同步。
+    CHECK(feed(&parser, on, sizeof(on) - 1) == 0);
+    CHECK(feed(&parser, off, sizeof(off)) == FRAME_LASER_OFF);
+    return 0;
+}
+
 int main(void)
 {
-    return verify_frames();
+    const int frames = verify_frames();
+    return frames != 0 ? frames : verify_laser_commands();
 }
