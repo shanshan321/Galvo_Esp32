@@ -4,7 +4,7 @@
  * @brief 
  * @version 0.1
  * @date 2026-12-06
- * 
+ * @note DAC驱动
  * @copyright Copyright (c) 2026
  * 
  */

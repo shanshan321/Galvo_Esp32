@@ -1,3 +1,13 @@
+/**
+ * @file playback.h
+ * @author Shine (2411618674@qq.com)
+ * @brief 
+ * @version 0.1
+ * @date 2026-12-06
+ * 
+ * @copyright Copyright (c) 2026
+ * 
+ */
 #pragma once
 
 #include "esp_err.h"

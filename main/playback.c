@@ -1,3 +1,14 @@
+/**
+ * @file playback.c
+ * @author Shine (2411618674@qq.com)
+ * @brief 
+ * @version 0.1
+ * @date 2026-12-06
+ * @note 振镜打点回放（playback）的实时输出引擎
+ *        USB CDC → 帧解析 → playback_publish入帧槽 → output_task 定时器节拍驱动 DAC8562 输出 XY。
+ * @copyright Copyright (c) 2026
+ * 
+ */
 #include "playback.h"
 
 #include <inttypes.h>
@@ -16,23 +27,28 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
+
+//目标打点节拍：每 40 µs 一个点，25 k 点 /s
 enum {
-    FRAME_SLOTS = 3,
-    CACHE_POINTS = 32,
-    PERIOD_US = 40,
-    OVERLOAD_WINDOW_US = 20000,
-    MAX_LATE_IN_WINDOW = 128,
-    MAX_IDLE_GAP_US = 250000,
-    REPORT_US = 5000000,
-    JITTER_BINS = 256,
+    FRAME_SLOTS = 3,                // 三帧双缓冲 + 待发布：filling / pending / playing
+    CACHE_POINTS = 32,              // 点本地缓存，减少跨大缓冲区反复读（PSRAM 友好）
+    PERIOD_US = 40,                 // 输出节拍：25 kHz 打点周期
+    OVERLOAD_WINDOW_US = 20000,     //滑动窗口监控过载，窗口内多次超时
+    MAX_LATE_IN_WINDOW = 128,       //漏拍就判定系统异常
+    MAX_IDLE_GAP_US = 250000,       //用来检测系统饿死：长时间进不了 FreeRTOS idle 钩子，代表高优先级任务占死 CPU
+    REPORT_US = 5000000,            // 每 5 秒打印一次统计日志
+    JITTER_BINS = 256,              //直方图统计桶，用来统计抖动、端到端延迟分布，方便看 P50、P99
     LATENCY_BINS = 1024,
 };
 
+
 typedef struct {
-    galvo_point_t *points;
-    uint16_t count;
-    uint32_t received_us;
+    galvo_point_t *points;          //点缓冲区指针、
+    uint16_t count;                 //本帧有效点数
+    uint32_t received_us;           //USB 收到这一帧的时间戳
 } track_frame_t;
+
+
 
 typedef struct {
     uint32_t jitter[JITTER_BINS];
@@ -51,43 +67,64 @@ typedef struct {
     uint32_t window_us;
 } output_stats_t;
 
+
 static const char *TAG = "playback";
-static track_frame_t slots[FRAME_SLOTS];
+
+static track_frame_t slots[FRAME_SLOTS];//创建三块帧槽
+
 static portMUX_TYPE frame_lock = portMUX_INITIALIZER_UNLOCKED;
-static int filling = 0;
-static int pending = -1;
-static int playing = -1;
-static atomic_uint received_bytes, published_frames, replaced_frames;
-static QueueHandle_t stats_ready, stats_free;
+
+static int filling = 0;                                                     //USB / 解析任务正在往里写点的槽
+static int pending = -1;                                                    //已经写完、等待播放任务切换的帧；`-1` 代表没有待切换帧
+static int playing = -1;                                                    //输出任务当前正在播放的槽
+static atomic_uint received_bytes, published_frames, replaced_frames;       //原子变量，跨任务统计，不加锁也能安全计数（relaxed 顺序，只做统计）。
+static QueueHandle_t stats_ready, stats_free;                               //统计双缓冲队列：一块正在打印，另一块留给输出任务继续填，避免打印日志阻塞实时输出
 static output_stats_t stats_storage[2];
 static portMUX_TYPE tick_lock = portMUX_INITIALIZER_UNLOCKED;
-static volatile uint32_t last_alarm_us;
+static volatile uint32_t last_alarm_us;                                     //定时器中断写、任务读：`alarm_sequence` 相当于节拍序号，用来识别漏拍。
 static volatile uint32_t alarm_sequence;
 static volatile uint32_t idle1_sequence;
-static galvo_point_t point_cache[CACHE_POINTS];
+static galvo_point_t point_cache[CACHE_POINTS];                             //片上小缓存，预取点，降低 PSRAM 抖动。
 
 static uint32_t time_us(void)
 {
     return (uint32_t)esp_timer_get_time();
 }
 
+/**
+ * @brief 解析器调用它，拿到当前正在填充的缓冲区，解析出来的点直接写这块内存。
+ * 
+ * @return galvo_point_t* 
+ */
 galvo_point_t *playback_write_buffer(void)
 {
     return slots[filling].points;
 }
 
+/**
+ * @brief 
+ *     // USB 任务只写 filling。锁内转移所有权，DAC 正在读取的 playing 不会被回收。
+ * @param count 
+ * @param received_us 
+ * @return galvo_point_t* 
+ */
 galvo_point_t *playback_publish(uint16_t count, uint32_t received_us)
 {
-    // USB 任务只写 filling。锁内转移所有权，DAC 正在读取的 playing 不会被回收。
+    //把 `count`、接收时间戳填入 `slots[filling]`
     slots[filling].count = count;
     slots[filling].received_us = received_us;
+
+    //进入临界区 `frame_lock`，保证和输出任务 `take_pending` 互斥；
     portENTER_CRITICAL(&frame_lock);
+
+    //如果 pending >= 0：已经有一个待播放帧，直接把旧 pending 变成新的 filling，旧 pending 被丢弃；流控策略：上位机发太快，新帧优先，旧 pending 丢掉；
     const bool replaced = pending >= 0;
     const int old_pending = pending;
     pending = filling;
     if (replaced) {
         filling = old_pending;
     } else {
+        //如果没有 pending：遍历找一个既不是 playing、也不是 pending 的空闲槽作为新 filling；
         for (int i = 0; i < FRAME_SLOTS; ++i) {
             if (i != playing && i != pending) {
                 filling = i;
@@ -96,10 +133,14 @@ galvo_point_t *playback_publish(uint16_t count, uint32_t received_us)
         }
     }
     portEXIT_CRITICAL(&frame_lock);
+
+    //计数 +1，返回新 `filling` 给解析器，准备写下一帧
     atomic_fetch_add_explicit(&published_frames, 1, memory_order_relaxed);
+
     if (replaced) {
         atomic_fetch_add_explicit(&replaced_frames, 1, memory_order_relaxed);
     }
+
     return slots[filling].points;
 }
 
@@ -108,9 +149,18 @@ void playback_record_rx(size_t bytes)
     atomic_fetch_add_explicit(&received_bytes, bytes, memory_order_relaxed);
 }
 
+/**
+ * @brief 输出任务调用：把 `pending` 交给 `playing`，把帧内容拷贝到局部变量 `frame`，pending 清 `-1`。
+ * 
+ * @param frame 
+ * @return true 
+ * @return false 
+ * @note 返回 true`代表拿到新帧
+ */
 static bool take_pending(track_frame_t *frame)
 {
     bool changed = false;
+    //临界区保护，防止 USB 任务同时修改。
     portENTER_CRITICAL(&frame_lock);
     if (pending >= 0) {
         playing = pending;
@@ -122,42 +172,67 @@ static bool take_pending(track_frame_t *frame)
     return changed;
 }
 
-static bool IRAM_ATTR on_alarm(gptimer_handle_t timer,
-                               const gptimer_alarm_event_data_t *event, void *arg)
+/**
+ * @brief GPTimer 中断 on_alarm,定时器每 40 μs 触发中断：
+ * 
+ * @param timer 
+ * @param event 
+ * @param arg 
+ * @return true 
+ * @return false 
+ */
+static bool IRAM_ATTR on_alarm(gptimer_handle_t timer,const gptimer_alarm_event_data_t *event, void *arg)
 {
     (void)timer;
     (void)event;
     // 只记时间并唤醒任务，SPI 和 PSRAM 工作均在任务中执行。
+    //记录时间戳、递增 `alarm_sequence`
     last_alarm_us = (uint32_t)esp_timer_get_time();
+
     ++alarm_sequence;
+
+    //`vTaskNotifyGiveFromISR` 给输出任务发通知唤醒
     BaseType_t wake = pdFALSE;
+
     vTaskNotifyGiveFromISR((TaskHandle_t)arg, &wake);
+
     return wake == pdTRUE;
 }
-
+/**
+ * @brief 钩子函数
+ * 
+ * @return true 
+ * @return false 
+ */
 static bool idle1_hook(void)
 {
     ++idle1_sequence;
     return true;
 }
 
+/**
+ * @brief 创建并启动 ESP-IDF 的 GPTimer，作为打点节拍源
+ * 
+ * @return esp_err_t 
+ */
 static esp_err_t start_timer(void)
 {
     gptimer_handle_t timer;
     const gptimer_config_t config = {
         .clk_src = GPTIMER_CLK_SRC_DEFAULT,
-        .direction = GPTIMER_COUNT_UP,
-        .resolution_hz = 1000000,
+        .direction = GPTIMER_COUNT_UP,          //向上计数
+        .resolution_hz = 1000000,               //resolution_hz = 1000000：定时器计数频率 1 MHz → 1 个 tick = 1 μs；
     };
     esp_err_t err = gptimer_new_timer(&config, &timer);
     if (err != ESP_OK) {
         return err;
     }
     const gptimer_event_callbacks_t callbacks = { .on_alarm = on_alarm };
+    //注册回调 on_alarm，并且把当前任务句柄（output_task）作为回调参数传给 ISR；ISR 里面用这个句柄发任务通知唤醒
     err = gptimer_register_event_callbacks(timer, &callbacks, xTaskGetCurrentTaskHandle());
     if (err == ESP_OK) {
         const gptimer_alarm_config_t alarm = {
-            .alarm_count = PERIOD_US,
+            .alarm_count = PERIOD_US,           //`PERIOD_US = 40`：计数到 40 就触发 alarm；自动重装，持续周期性触发，也就是 40 μs 一次节拍
             .reload_count = 0,
             .flags.auto_reload_on_alarm = true,
         };
@@ -178,11 +253,26 @@ static esp_err_t start_timer(void)
     return err;
 }
 
+/**
+ * @brief 直方图打桩函数
+ * 
+ * @param bins 
+ * @param size 
+ * @param sample 
+ */
 static void increment_bin(uint32_t *bins, size_t size, uint32_t sample)
 {
     ++bins[sample < size ? sample : size - 1];
 }
 
+/**
+ * @brief percentile 分位数计算
+ * 
+ * @param bins 
+ * @param size 
+ * @param pct 
+ * @return unsigned 
+ */
 static unsigned percentile(const uint32_t *bins, size_t size, unsigned pct)
 {
     uint32_t total = 0;
@@ -203,6 +293,11 @@ static unsigned percentile(const uint32_t *bins, size_t size, unsigned pct)
     return size - 1;
 }
 
+/**
+ * @brief 打印统计日志
+ * 
+ * @param arg 
+ */
 static void report_task(void *arg)
 {
     (void)arg;
@@ -237,15 +332,23 @@ static void report_task(void *arg)
     }
 }
 
+/**
+ * @brief 核心实时播放任务
+ * 
+ * @param arg 
+ */
 static void output_task(void *arg)
 {
     (void)arg;
     int actual_khz = 0;
+    //初始化 DAC
     esp_err_t err = dac8562_init(&actual_khz);
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "DAC initialized at center; SCLK=%d kHz", actual_khz);
+        //注册 idle 钩子：用来检测 CPU 是不是一直忙、进不了 idle；
         err = esp_register_freertos_idle_hook_for_cpu(idle1_hook, xPortGetCoreID());
         if (err == ESP_OK) {
+            //启动节拍定时器
             err = start_timer();
             if (err != ESP_OK) {
                 esp_deregister_freertos_idle_hook_for_cpu(idle1_hook, xPortGetCoreID());
@@ -260,7 +363,10 @@ static void output_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
+
+    //初始状态标记激光就绪
     laser_ctrl_set_ready(true);
+
     bool healthy = true;
 
     track_frame_t frame = {0};
@@ -276,14 +382,18 @@ static void output_task(void *arg)
     uint32_t seen_idle = idle1_sequence;
     output_stats_t *stats = &stats_storage[0];
 
+   
     for (;;) {
+         //阻塞等待定时器中断唤醒
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         // 通知只负责唤醒。定时器与任务在同一核，锁内取一致的序号和时间。
         // 若中断恰在唤醒和取样之间到达，下次唤醒会跳过重复序号。
+        //临界区一次性读出节拍序号和时间，保证两者配对一致
         portENTER_CRITICAL(&tick_lock);
         const uint32_t current_alarm = alarm_sequence;
         const uint32_t alarm = last_alarm_us;
         portEXIT_CRITICAL(&tick_lock);
+        //ticks 代表从上次处理到现在一共来了多少个节拍。ticks > 1代表漏拍（missed），定时器中断来了但是任务来不及处理。
         const uint32_t ticks = current_alarm - seen_alarm;
         if (ticks == 0) {
             continue;
@@ -306,6 +416,8 @@ static void output_task(void *arg)
         have_alarm = true;
 
         const bool was_scanning = frame.count > 1;
+
+        //如果拿到新帧，重置点索引、缓存标记，标记这是本帧第一个点（用来算端到端延迟）
         if (take_pending(&frame)) {
             if (was_scanning != (frame.count > 1)) {
                 have_submit = false;
@@ -316,9 +428,11 @@ static void output_task(void *arg)
         }
 
         galvo_point_t point = { DAC8562_CENTER_CODE, DAC8562_CENTER_CODE };
+
+        //取点 + 缓存预取
         if (frame.count > 0) {
-            if (cached == 0 || point_index < cache_start ||
-                point_index >= cache_start + cached) {
+            //当前点不在缓存范围内，一次性拷贝一批点到片上 `point_cache`，减少频繁访问 SPIRAM
+            if (cached == 0 || point_index < cache_start ||point_index >= cache_start + cached) {
                 cache_start = point_index;
                 const uint16_t available = frame.count - point_index;
                 cached = available < CACHE_POINTS ? available : CACHE_POINTS;
@@ -328,12 +442,16 @@ static void output_task(void *arg)
         }
         // DAC 保持已锁存的电压，回中和单点停留不必反复发送同一组 SPI 帧。
         // 多点扫描仍逐拍发送，即使相邻点相同也保留原有的停留时序。
-        const bool write_dac = frame.count > 1 || !last_point_valid ||
-            point.x != last_point.x || point.y != last_point.y;
+        //如果是多点扫描（`count>1`）：哪怕坐标不变，也要发 DAC，保证时序、停留时间严格符合节拍
+        //如果是单点、并且坐标没变、上一次有效：不写 SPI，标记为 `held`，节省 SPI 带宽；
+        //如果上次 DAC 出错无效，强制重写。
+        const bool write_dac = frame.count > 1 || !last_point_valid ||point.x != last_point.x || point.y != last_point.y;
+        //输出 + 健康判断
         err = write_dac ? dac8562_write_xy(point.x, point.y) : ESP_OK;
         const uint32_t submit = time_us();
         const uint32_t completion = submit - alarm;
         if (err != ESP_OK) {
+            //SPI 出错：标记 `last_point_valid = false`，统计 `spi_errors`；如果之前是健康状态，立刻 `laser_ctrl_set_ready(false)`，触发激光关断保护；
             last_point_valid = false;
             ++stats->spi_errors;
             if (healthy) {
@@ -341,6 +459,7 @@ static void output_task(void *arg)
                 healthy = false;
             }
         } else {
+            //恢复正常并且没有漏拍、周期满足：恢复 `laser_ctrl_set_ready(true)`，激光允许开启
             if (!healthy && missed == 0 && completion < PERIOD_US) {
                 laser_ctrl_set_ready(true);
                 healthy = true;
@@ -410,7 +529,7 @@ static void output_task(void *arg)
                 laser_ctrl_set_ready(false);
                 healthy = false;
             }
-            // 等至少一个完整的 RTOS tick，让 IDLE1 真正得到执行机会。
+            //主动让出 CPU，给 idle 任务跑，防止看门狗或者系统彻底锁死；
             vTaskDelay(2);
             last_idle_us = time_us();
         }
@@ -427,11 +546,16 @@ static void output_task(void *arg)
     }
 }
 
+/**
+ * @brief 引擎初始化
+ * 
+ * @return esp_err_t 
+ */
 esp_err_t playback_start(void)
 {
+    //三块帧缓冲区放在 SPIRAM，每块最大容纳 `GALVO_MAX_POINTS` 个点。
     for (int i = 0; i < FRAME_SLOTS; ++i) {
-        slots[i].points = heap_caps_malloc(GALVO_MAX_POINTS * sizeof(galvo_point_t),
-                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        slots[i].points = heap_caps_malloc(GALVO_MAX_POINTS * sizeof(galvo_point_t),MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!slots[i].points) {
             for (int j = 0; j < i; ++j) {
                 heap_caps_free(slots[j].points);
@@ -446,10 +570,8 @@ esp_err_t playback_start(void)
     }
     output_stats_t *free_stats = &stats_storage[1];
     xQueueSend(stats_free, &free_stats, 0);
-    if (xTaskCreatePinnedToCore(report_task, "galvo_stats", 4096, NULL, 2,
-                                NULL, 0) != pdPASS ||
-        xTaskCreatePinnedToCore(output_task, "galvo_dac", 4096, NULL, 20,
-                                NULL, 1) != pdPASS) {
+    if (xTaskCreatePinnedToCore(report_task, "galvo_stats", 4096, NULL, 2,NULL, 0) != pdPASS ||
+        xTaskCreatePinnedToCore(output_task, "galvo_dac", 4096, NULL, 20,NULL, 1) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;

@@ -1,22 +1,60 @@
+/**
+ * @file frame_parser.c
+ * @author Shine (2411618674@qq.com)
+ * @brief 
+ * @version 0.1
+ * @date 2026-12-06
+ * 
+ * @copyright Copyright (c) 2026
+ * 
+ */
 #include "frame_parser.h"
 
 enum parser_state {
-    HEADER_FIRST, HEADER_SECOND, COUNT_HIGH, COUNT_LOW, COORDINATES,
-    LASER_MAGIC_L, LASER_MAGIC_S, LASER_OPCODE, LASER_CHECK
+    HEADER_FIRST,   // 等待第一个 0xFF
+    HEADER_SECOND,  // 已经收到一个 FF，等第二个 FF
+    COUNT_HIGH,     // count 高字节
+    COUNT_LOW,      // count 低字节
+    COORDINATES,    // 收集单个点的 4 字节 XY
+    LASER_MAGIC_L,  // count=0，期待 'L' (0x4c)
+    LASER_MAGIC_S,  // 收到 L，期待 'S' (0x53)
+    LASER_OPCODE,   // 收到 LS，等待激光命令码
+    LASER_CHECK     // 等待校验字节
 };
 
 enum { LASER_ON_OPCODE = 0xa5, LASER_OFF_OPCODE = 0x5a };
 
+/**
+ * @brief 把两个字节拼成一个大端（Big-Endian）16 位无符号整数
+ * 
+ * @param bytes 
+ * @return uint16_t 
+ */
 static uint16_t read_be16(const uint8_t *bytes)
 {
     return ((uint16_t)bytes[0] << 8) | bytes[1];
 }
 
+/**
+ * @brief 复合字面量初始化，把整个 `parser` 结构体覆盖重置
+ * 
+ * @param parser 
+ * @param points 
+ * @note  其余成员（`state`、`count`、`index`、`data_bytes`、`laser_opcode`、`xy[]`）会被零初始化； 解析器回到干净初始状态，准备接收下一帧。
+ */
 void frame_parser_reset(frame_parser_t *parser, galvo_point_t *points)
 {
     *parser = (frame_parser_t){ .points = points };
 }
 
+
+/**
+ * @brief 一次喂入一个字节，状态机驱动
+ * 
+ * @param parser 
+ * @param byte 
+ * @return uint16_t 
+ */
 uint16_t frame_parser_byte(frame_parser_t *parser, uint8_t byte)
 {
     switch (parser->state) {
