@@ -126,3 +126,19 @@ UART0 日志通过外接 USB 转串口读取：GPIO8（TX）接模块 RX，共�
 只接 ESP32-S3 时，`writes` 与 `spi_errors` 可用于看主控是否提交 SPI，不能证明 DAC 模拟端或振镜已经动作。有输出但小圆成直线时，先用上面的单轴指令分别检查 DAC 的 `VOUTA`（X）和 `VOUTB`（Y）。
 
 对应固件：[帧解析](main/frame_parser.c) · [CDC 接收](main/main.c) · [运动播放](main/playback.c) · [激光控制](main/laser_ctrl.c)
+
+## 全局亮度（电源 PWM 试验）
+
+GPIO3 使用 LEDC 硬件 PWM，默认 10 kHz、8 位分辨率。AO3400A 开关激光模块电源，实际调光效果需验证；亮度值代表占空比，不代表线性光功率。测试频率在 `main/laser_ctrl.c` 的 `LASER_PWM_HZ` 修改。
+
+格式：`FF FF 00 00 4C 42 LEVEL CHECK A5`，共 9 字节。`LEVEL` 为 0～255，`CHECK = LEVEL XOR FF`，末字节固定 A5。校验或结束字节错误不执行。命令放在完整坐标帧之间，通过应用 USB CDC 以 HEX 发送，不加换行。
+
+| 占空比 | 命令 |
+| --- | --- |
+| 0% | `FF FF 00 00 4C 42 00 FF A5` |
+| 约 25% | `FF FF 00 00 4C 42 40 BF A5` |
+| 约 50% | `FF FF 00 00 4C 42 80 7F A5` |
+| 约 75% | `FF FF 00 00 4C 42 BF 40 A5` |
+| 100% | `FF FF 00 00 4C 42 FF 00 A5` |
+
+设置亮度不会开启已关闭的激光。原开命令按保存亮度开启，关命令保留亮度。亮度 0 强制输出低；255 持续高。上电默认关闭、亮度 255，不保存到 Flash。故障关闭后恢复不自动开启，必须重新发送开命令。先设置较低亮度再发送开命令进行测试。

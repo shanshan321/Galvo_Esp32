@@ -18,7 +18,7 @@
 
 
 //`UINT16_MAX` 就是 `0xFFFF`。- `FRAME_LASER_ON = 0xFFFE` `FRAME_LASER_OFF = 0xFFFF`
-enum { FRAME_LASER_ON = UINT16_MAX - 1, FRAME_LASER_OFF = UINT16_MAX };
+enum { FRAME_LASER_BRIGHTNESS = UINT16_MAX - 2, FRAME_LASER_ON = UINT16_MAX - 1, FRAME_LASER_OFF = UINT16_MAX };
 
 //振镜点结构体
 typedef struct {
@@ -34,6 +34,7 @@ typedef struct {
     uint8_t state;              // 状态机状态
     uint8_t data_bytes;         // 在 xy[4] 里已经收到多少字节
     uint8_t xy[4];              // 临时缓存：单个点 4 字节原始数据
+    uint8_t brightness;         // 已校验的亮度值 0～255
     uint8_t laser_opcode;       // 保存激光命令码（0xa5 / 0x5a），给校验用
 } frame_parser_t;
 
@@ -52,6 +53,6 @@ void frame_parser_reset(frame_parser_t *parser, galvo_point_t *points);
  * @param parser 
  * @param byte 
  * @return uint16_t 
- * @note// 返回 0 表示没有完整消息，1～GALVO_MAX_POINTS 表示坐标点数，另有两个激光事件。仅坐标帧需要发布并切换可写缓冲。
+ * @note// 返回 0 表示没有完整消息，1～GALVO_MAX_POINTS 表示坐标点数，另有三个激光事件。仅坐标帧需要发布并切换可写缓冲。
  */
 uint16_t frame_parser_byte(frame_parser_t *parser, uint8_t byte);

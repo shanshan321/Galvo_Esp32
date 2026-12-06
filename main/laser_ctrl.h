@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <stdbool.h>
+#include <stdint.h>
 #include "esp_err.h"
 /**
  * @brief 初始化激光器
@@ -33,3 +34,6 @@ void laser_ctrl_set_ready(bool ready);
  * 仅由应用 USB CDC 的完整激光命令调用。关命令始终有效。
  */
 void laser_ctrl_apply_command(bool enable);
+
+// 设置占空比，0～255；不会开启已关闭的激光。
+void laser_ctrl_set_brightness(uint8_t level);

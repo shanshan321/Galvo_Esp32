@@ -65,3 +65,5 @@ python tools/send_xy_frame.py COM32 build/galvo-patterns/circle-test.hex.txt
 cc -std=c11 -Wall -Wextra -Werror -Imain main/frame_parser.c tests/frame_parser_test.c -o frame_parser_test
 ./frame_parser_test
 ```
+
+亮度控制支持默认 10 kHz 电源 PWM，新增 `LB` 命令，详见 [协议说明](SERIAL_PROTOCOL.md#全局亮度电源-pwm-试验)。普通两线激光模块的响应需实测。

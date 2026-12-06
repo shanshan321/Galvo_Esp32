@@ -19,6 +19,7 @@ enum parser_state {
     LASER_MAGIC_L,  // count=0，期待 'L' (0x4c)
     LASER_MAGIC_S,  // 收到 L，期待 'S' (0x53)
     LASER_OPCODE,   // 收到 LS，等待激光命令码
+    BRIGHTNESS_VALUE, BRIGHTNESS_CHECK, BRIGHTNESS_END,
     LASER_CHECK     // 等待校验字节
 };
 
@@ -105,8 +106,23 @@ uint16_t frame_parser_byte(frame_parser_t *parser, uint8_t byte)
             (byte == 0xff ? HEADER_SECOND : HEADER_FIRST);
         break;
     case LASER_MAGIC_S:
-        parser->state = byte == 0x53 ? LASER_OPCODE :
+        parser->state = byte == 0x42 ? BRIGHTNESS_VALUE : byte == 0x53 ? LASER_OPCODE :
             (byte == 0xff ? HEADER_SECOND : HEADER_FIRST);
+        break;
+    case BRIGHTNESS_VALUE:
+        parser->laser_opcode = byte;
+        parser->state = BRIGHTNESS_CHECK;
+        break;
+    case BRIGHTNESS_CHECK:
+        parser->state = (byte ^ parser->laser_opcode) == UINT8_MAX ? BRIGHTNESS_END :
+            (byte == 0xff ? HEADER_SECOND : HEADER_FIRST);
+        break;
+    case BRIGHTNESS_END:
+        parser->state = byte == 0xff ? HEADER_SECOND : HEADER_FIRST;
+        if (byte == 0xa5) {
+            parser->brightness = parser->laser_opcode;
+            return FRAME_LASER_BRIGHTNESS;
+        }
         break;
     case LASER_OPCODE:
         if (byte == LASER_ON_OPCODE || byte == LASER_OFF_OPCODE) {

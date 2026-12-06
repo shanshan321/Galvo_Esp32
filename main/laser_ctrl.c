@@ -10,62 +10,90 @@
  */
 
 #include "laser_ctrl.h"
-
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
-//激光器驱动IO引脚定义
 #define LASER_OUTPUT GPIO_NUM_3
+// 电源 PWM 试验频率；需根据实际激光模块的响应验证。
+#define LASER_PWM_HZ 100000
 
-//创建自旋锁，初始化成未上锁状态
-static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
-//全局状态标记
+static SemaphoreHandle_t state_lock;
 static bool output_ready;
+static bool enabled;
+static uint8_t brightness = 255;
 
-/**
- * @brief 设置激光模块就绪状态，实现故障联锁保护
- * @param ready  true：模块就绪；false：故障，立即关断激光
- * @note 故障恢复为就绪后，不会自动开启激光，需要调用使能接口主动打开
- */
+// 所有调用者均在任务上下文，互斥锁串行化跨核 PWM 操作。
+static void apply_output(void)
+{
+    if (!enabled || !output_ready || brightness == 0) {
+        ESP_ERROR_CHECK(ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0));
+    } else {
+        // 8 位计数周期为 256；最大占空比映射到 256，实现持续高电平。
+        const uint32_t duty = ((uint32_t)brightness * 256 + 127) / 255;
+        ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty));
+        ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0));
+    }
+}
+
 void laser_ctrl_set_ready(bool ready)
 {
-    portENTER_CRITICAL(&state_lock);
+    xSemaphoreTake(state_lock, portMAX_DELAY);
     output_ready = ready;
     if (!ready) {
-        gpio_set_level(LASER_OUTPUT, 0);
+        enabled = false;
+        apply_output();
     }
-    portEXIT_CRITICAL(&state_lock);
+    xSemaphoreGive(state_lock);
 }
 
-/**
- * @brief 控制激光器开关函数
- * 
- * @param enable true：打开激光；false，关断激光
- * @note USB CDC 的完整激光命令调用。关命令始终有效。
- */
 void laser_ctrl_apply_command(bool enable)
 {
-    // 串口开关与 DAC 故障关断共用一把锁。故障期间的开命令不会排队。
-    portENTER_CRITICAL(&state_lock);
+    xSemaphoreTake(state_lock, portMAX_DELAY);
     if (!enable || output_ready) {
-        gpio_set_level(LASER_OUTPUT, enable ? 1 : 0);
+        enabled = enable;
+        apply_output();
     }
-    portEXIT_CRITICAL(&state_lock);
+    xSemaphoreGive(state_lock);
 }
-/**
- * @brief 初始化激光器
- * 
- * @return esp_err_t 
- */
+
+void laser_ctrl_set_brightness(uint8_t level)
+{
+    xSemaphoreTake(state_lock, portMAX_DELAY);
+    brightness = level;
+    apply_output();
+    xSemaphoreGive(state_lock);
+}
+
 esp_err_t laser_ctrl_init(void)
 {
-    // 上电先清输出锁存，再使能输出引脚，避免初始化时点亮。
-    //高电平亮，低电平灭
     gpio_set_level(LASER_OUTPUT, 0);
-
     const gpio_config_t output = {
-        .pin_bit_mask = 1ULL << LASER_OUTPUT,//1ULL << LASER_OUTPUT`：把对应引脚位置置 1，表示要配置这个 GPIO；
-        .mode = GPIO_MODE_OUTPUT,//普通推挽输出
+        .pin_bit_mask = 1ULL << LASER_OUTPUT,
+        .mode = GPIO_MODE_OUTPUT,
     };
-    return gpio_config(&output);
+    esp_err_t err = gpio_config(&output);
+    if (err != ESP_OK) return err;
+    state_lock = xSemaphoreCreateMutex();
+    if (!state_lock) return ESP_ERR_NO_MEM;
+    const ledc_timer_config_t timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_8_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = LASER_PWM_HZ,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    err = ledc_timer_config(&timer);
+    if (err != ESP_OK) return err;
+    const ledc_channel_config_t channel = {
+        .gpio_num = LASER_OUTPUT,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 0,
+        .hpoint = 0,
+    };
+    return ledc_channel_config(&channel);
 }

@@ -90,8 +90,37 @@ static int verify_laser_commands(void)
     return 0;
 }
 
+static int verify_brightness(void)
+{
+    frame_parser_t parser;
+    frame_parser_reset(&parser, points);
+    for (unsigned level = 0; level < 256; ++level) {
+        uint8_t cmd[] = {0xff, 0xff, 0, 0, 0x4c, 0x42, level, level ^ 0xff, 0xa5};
+        for (size_t i = 0; i + 1 < sizeof(cmd); ++i)
+            CHECK(frame_parser_byte(&parser, cmd[i]) == 0);
+        CHECK(frame_parser_byte(&parser, 0xa5) == FRAME_LASER_BRIGHTNESS);
+        CHECK(parser.brightness == level);
+        cmd[7] ^= 1;
+        for (size_t i = 0; i < sizeof(cmd); ++i)
+            CHECK(frame_parser_byte(&parser, cmd[i]) == 0);
+        frame_parser_reset(&parser, points);
+        cmd[7] ^= 1;
+        cmd[8] = 0;
+        CHECK(feed(&parser, cmd, sizeof(cmd)) == 0);
+        cmd[8] = 0xa5;
+        CHECK(feed(&parser, cmd, sizeof(cmd)) == FRAME_LASER_BRIGHTNESS);
+        // 半条命令被超时清除后，尾部不能触发亮度事件。
+        CHECK(feed(&parser, cmd, 8) == 0);
+        frame_parser_reset(&parser, points);
+        CHECK(frame_parser_byte(&parser, 0xa5) == 0);
+    }
+    return 0;
+}
+
 int main(void)
 {
     const int frames = verify_frames();
-    return frames != 0 ? frames : verify_laser_commands();
+    if (frames != 0) return frames;
+    const int laser = verify_laser_commands();
+    return laser != 0 ? laser : verify_brightness();
 }
