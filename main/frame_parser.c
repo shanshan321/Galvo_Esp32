@@ -15,6 +15,8 @@ enum parser_state {
     HEADER_SECOND,  // 已经收到一个 FF，等第二个 FF
     COUNT_HIGH,     // count 高字节
     COUNT_LOW,      // count 低字节
+    MARKED_COUNT_HIGH, MARKED_COUNT_LOW, MARKED_ON_TICKS, MARKED_OFF_TICKS,
+    MARKED_FLAGS, MARKED_CRC_HIGH, MARKED_CRC_LOW,
     COORDINATES,    // 收集单个点的 4 字节 XY
     LASER_MAGIC_L,  // count=0，期待 'L' (0x4c)
     LASER_MAGIC_S,  // 收到 L，期待 'S' (0x53)
@@ -34,6 +36,15 @@ enum { LASER_ON_OPCODE = 0xa5, LASER_OFF_OPCODE = 0x5a };
 static uint16_t read_be16(const uint8_t *bytes)
 {
     return ((uint16_t)bytes[0] << 8) | bytes[1];
+}
+
+static uint16_t crc16_byte(uint16_t crc, uint8_t byte)
+{
+    crc ^= (uint16_t)byte << 8;
+    for (unsigned i = 0; i < 8; ++i) {
+        crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+    }
+    return crc;
 }
 
 /**
@@ -75,11 +86,17 @@ uint16_t frame_parser_byte(frame_parser_t *parser, uint8_t byte)
         parser->count |= byte;
         parser->index = 0;
         parser->data_bytes = 0;
+        parser->timing = (galvo_timing_t){0};
         if (parser->count > 0 && parser->count <= GALVO_MAX_POINTS) {
             parser->state = COORDINATES;
         } else if (parser->count == 0) {
             // 点数 0 不属于坐标协议，后接固定标记与命令校验。
             parser->state = LASER_MAGIC_L;
+        } else if (parser->count == GALVO_MARKED_FRAME) {
+            parser->timing.marked = true;
+            parser->invalid_flags = false;
+            parser->crc = crc16_byte(crc16_byte(UINT16_MAX, 0xff), 0xfe);
+            parser->state = MARKED_COUNT_HIGH;
         } else if (parser->count == UINT16_MAX) {
             // 连续 FF 中，最后两个字节仍可能是下一个帧头。
             parser->state = COUNT_HIGH;
@@ -87,15 +104,58 @@ uint16_t frame_parser_byte(frame_parser_t *parser, uint8_t byte)
             parser->state = byte == 0xff ? HEADER_SECOND : HEADER_FIRST;
         }
         break;
+    case MARKED_COUNT_HIGH:
+        parser->count = (uint16_t)byte << 8;
+        parser->crc = crc16_byte(parser->crc, byte);
+        parser->state = MARKED_COUNT_LOW;
+        break;
+    case MARKED_COUNT_LOW:
+        parser->count |= byte;
+        parser->crc = crc16_byte(parser->crc, byte);
+        parser->state = parser->count > 0 && parser->count <= GALVO_MAX_POINTS
+            ? MARKED_ON_TICKS : (byte == 0xff ? HEADER_SECOND : HEADER_FIRST);
+        break;
+    case MARKED_ON_TICKS:
+        parser->timing.on_ticks = byte;
+        parser->crc = crc16_byte(parser->crc, byte);
+        parser->state = MARKED_OFF_TICKS;
+        break;
+    case MARKED_OFF_TICKS:
+        parser->timing.off_ticks = byte;
+        parser->crc = crc16_byte(parser->crc, byte);
+        parser->state = COORDINATES;
+        break;
+    case MARKED_FLAGS:
+        parser->crc = crc16_byte(parser->crc, byte);
+        parser->invalid_flags |= (byte & ~GALVO_POINT_LIGHT) != 0;
+        parser->points[parser->index++].flags = byte;
+        parser->state = parser->index == parser->count ? MARKED_CRC_HIGH : COORDINATES;
+        break;
+    case MARKED_CRC_HIGH:
+        parser->received_crc = (uint16_t)byte << 8;
+        parser->state = MARKED_CRC_LOW;
+        break;
+    case MARKED_CRC_LOW:
+        parser->received_crc |= byte;
+        parser->state = HEADER_FIRST;
+        if (!parser->invalid_flags && parser->received_crc == parser->crc) {
+            return parser->count;
+        }
+        break;
     case COORDINATES:
+        if (parser->timing.marked) {
+            parser->crc = crc16_byte(parser->crc, byte);
+        }
         parser->xy[parser->data_bytes++] = byte;
         if (parser->data_bytes == sizeof(parser->xy)) {
             parser->data_bytes = 0;
-            parser->points[parser->index++] = (galvo_point_t) {
+            parser->points[parser->index] = (galvo_point_t) {
                 .x = read_be16(parser->xy),
                 .y = read_be16(parser->xy + 2),
             };
-            if (parser->index == parser->count) {
+            if (parser->timing.marked) {
+                parser->state = MARKED_FLAGS;
+            } else if (++parser->index == parser->count) {
                 parser->state = HEADER_FIRST;
                 return parser->count;
             }

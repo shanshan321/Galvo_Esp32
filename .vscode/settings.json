@@ -13,5 +13,5 @@
     "board/esp32s3-builtin.cfg"
   ],
   "idf.flashType": "UART",
-  "idf.port": "COM34"
+  "idf.port": "COM35"
 }

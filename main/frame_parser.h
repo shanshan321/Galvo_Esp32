@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -20,10 +21,19 @@
 //`UINT16_MAX` 就是 `0xFFFF`。- `FRAME_LASER_ON = 0xFFFE` `FRAME_LASER_OFF = 0xFFFF`
 enum { FRAME_LASER_BRIGHTNESS = UINT16_MAX - 2, FRAME_LASER_ON = UINT16_MAX - 1, FRAME_LASER_OFF = UINT16_MAX };
 
+enum { GALVO_MARKED_FRAME = 0xfffe, GALVO_POINT_LIGHT = 1 };
+
+typedef struct {
+    bool marked;
+    uint8_t on_ticks;
+    uint8_t off_ticks;
+} galvo_timing_t;
+
 //振镜点结构体
 typedef struct {
     uint16_t x;
     uint16_t y;
+    uint8_t flags;
 } galvo_point_t;
 
 //解析器状态结构体
@@ -34,6 +44,10 @@ typedef struct {
     uint8_t state;              // 状态机状态
     uint8_t data_bytes;         // 在 xy[4] 里已经收到多少字节
     uint8_t xy[4];              // 临时缓存：单个点 4 字节原始数据
+    galvo_timing_t timing;
+    uint16_t crc;
+    uint16_t received_crc;
+    bool invalid_flags;
     uint8_t brightness;         // 已校验的亮度值 0～255
     uint8_t laser_opcode;       // 保存激光命令码（0xa5 / 0x5a），给校验用
 } frame_parser_t;

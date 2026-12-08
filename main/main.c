@@ -65,7 +65,7 @@ static void cdc_rx(int port, cdcacm_event_t *event)
                 laser_ctrl_set_brightness(parser.brightness);
             } else if (result > 0) {//解析出一个有效的振镜点帧，`result` 是帧长度或标记
                 //写到这个新点缓冲区
-                galvo_point_t *next =playback_publish(result, (uint32_t)esp_timer_get_time());
+                galvo_point_t *next =playback_publish(result, (uint32_t)esp_timer_get_time(), parser.timing);
 
                 //重置解析器
                 frame_parser_reset(&parser, next);

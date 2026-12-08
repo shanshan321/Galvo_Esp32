@@ -46,9 +46,24 @@ typedef struct {
     galvo_point_t *points;          //点缓冲区指针、
     uint16_t count;                 //本帧有效点数
     uint32_t received_us;           //USB 收到这一帧的时间戳
+    galvo_timing_t timing;
 } track_frame_t;
 
 
+
+typedef enum {
+    PROTECT_NONE, PROTECT_MISSED, PROTECT_DEADLINE, PROTECT_SPI,
+    PROTECT_OVERLOAD, PROTECT_IDLE, PROTECT_REASON_COUNT
+} protection_reason_t;
+
+static const char *const protection_names[] = {
+    [PROTECT_NONE] = "none",
+    [PROTECT_MISSED] = "missed",
+    [PROTECT_DEADLINE] = "deadline",
+    [PROTECT_SPI] = "spi",
+    [PROTECT_OVERLOAD] = "overload",
+    [PROTECT_IDLE] = "idle",
+};
 
 typedef struct {
     uint32_t jitter[JITTER_BINS];
@@ -65,6 +80,20 @@ typedef struct {
     uint32_t max_completion_us;
     uint32_t max_latency_us;
     uint32_t window_us;
+    uint32_t protections[PROTECT_REASON_COUNT];
+    uint32_t disarmed;
+    uint32_t max_gate_us;
+    uint32_t max_wake_us;
+    uint32_t max_prepare_us;
+    uint32_t max_dac_us;
+    uint32_t max_post_us;
+    uint32_t late_refills;
+    uint32_t late_before_dac;
+    uint32_t late_at_dac;
+    uint32_t late_after_dac;
+    protection_reason_t last_protection;
+    bool marked;
+    uint16_t point_count;
 } output_stats_t;
 
 
@@ -75,6 +104,7 @@ static track_frame_t slots[FRAME_SLOTS];//创建三块帧槽
 static portMUX_TYPE frame_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static int filling = 0;                                                     //USB / 解析任务正在往里写点的槽
+static atomic_uint frame_pending;
 static int pending = -1;                                                    //已经写完、等待播放任务切换的帧；`-1` 代表没有待切换帧
 static int playing = -1;                                                    //输出任务当前正在播放的槽
 static atomic_uint received_bytes, published_frames, replaced_frames;       //原子变量，跨任务统计，不加锁也能安全计数（relaxed 顺序，只做统计）。
@@ -108,11 +138,12 @@ galvo_point_t *playback_write_buffer(void)
  * @param received_us 
  * @return galvo_point_t* 
  */
-galvo_point_t *playback_publish(uint16_t count, uint32_t received_us)
+galvo_point_t *playback_publish(uint16_t count, uint32_t received_us, galvo_timing_t timing)
 {
     //把 `count`、接收时间戳填入 `slots[filling]`
     slots[filling].count = count;
     slots[filling].received_us = received_us;
+    slots[filling].timing = timing;
 
     //进入临界区 `frame_lock`，保证和输出任务 `take_pending` 互斥；
     portENTER_CRITICAL(&frame_lock);
@@ -132,6 +163,7 @@ galvo_point_t *playback_publish(uint16_t count, uint32_t received_us)
             }
         }
     }
+    atomic_store_explicit(&frame_pending, 1, memory_order_relaxed);
     portEXIT_CRITICAL(&frame_lock);
 
     //计数 +1，返回新 `filling` 给解析器，准备写下一帧
@@ -159,6 +191,10 @@ void playback_record_rx(size_t bytes)
  */
 static bool take_pending(track_frame_t *frame)
 {
+    // 只有一条消费任务。原子标记用于跳过空轮询，槽位仍由锁保护。
+    if (!atomic_load_explicit(&frame_pending, memory_order_relaxed)) {
+        return false;
+    }
     bool changed = false;
     //临界区保护，防止 USB 任务同时修改。
     portENTER_CRITICAL(&frame_lock);
@@ -166,6 +202,7 @@ static bool take_pending(track_frame_t *frame)
         playing = pending;
         pending = -1;
         *frame = slots[playing];
+        atomic_store_explicit(&frame_pending, 0, memory_order_relaxed);
         changed = true;
     }
     portEXIT_CRITICAL(&frame_lock);
@@ -298,10 +335,30 @@ static unsigned percentile(const uint32_t *bins, size_t size, unsigned pct)
  * 
  * @param arg 
  */
+static void protect_laser(output_stats_t *stats, protection_reason_t reason)
+{
+    if (laser_ctrl_set_ready(false)) {
+        ++stats->disarmed;
+    }
+    ++stats->protections[reason];
+    stats->last_protection = reason;
+}
+
+static void set_track_light(output_stats_t *stats, bool light)
+{
+    const uint32_t start = time_us();
+    laser_ctrl_set_track_light(light);
+    const uint32_t elapsed = time_us() - start;
+    if (elapsed > stats->max_gate_us) {
+        stats->max_gate_us = elapsed;
+    }
+}
+
 static void report_task(void *arg)
 {
     (void)arg;
     uint32_t last_bytes = 0, last_frames = 0, last_replaced = 0;
+    uint32_t last_pwm_starts = 0, last_open_accepted = 0, last_open_rejected = 0;
     for (;;) {
         output_stats_t *stats;
         xQueueReceive(stats_ready, &stats, portMAX_DELAY);
@@ -323,6 +380,33 @@ static void report_task(void *arg)
                  stats->max_period_us, percentile(stats->jitter, JITTER_BINS, 99),
                  stats->max_completion_us, percentile(stats->latency, LATENCY_BINS, 50),
                  percentile(stats->latency, LATENCY_BINS, 99), stats->max_latency_us);
+        const laser_ctrl_status_t laser = laser_ctrl_get_status();
+        ESP_LOGI(TAG, "laser mode=%s points=%u enabled=%u ready=%u track_light=%u level=%u"
+                 " pwm_starts=%" PRIu32 " gate_max=%" PRIu32 " us"
+                 " open_ok=%" PRIu32 " open_rejected=%" PRIu32,
+                 stats->marked ? "marked" : "legacy", (unsigned)stats->point_count,
+                 (unsigned)laser.enabled, (unsigned)laser.ready, (unsigned)laser.track_light,
+                 (unsigned)laser.brightness, laser.pwm_starts - last_pwm_starts, stats->max_gate_us,
+                 laser.open_accepted - last_open_accepted, laser.open_rejected - last_open_rejected);
+        ESP_LOGI(TAG, "laser protection missed=%" PRIu32 " deadline=%" PRIu32
+                 " spi=%" PRIu32 " overload=%" PRIu32 " idle=%" PRIu32
+                 " disarmed=%" PRIu32 " last=%s",
+                 stats->protections[PROTECT_MISSED], stats->protections[PROTECT_DEADLINE],
+                 stats->protections[PROTECT_SPI], stats->protections[PROTECT_OVERLOAD],
+                 stats->protections[PROTECT_IDLE], stats->disarmed,
+                 protection_names[stats->last_protection]);
+        if (stats->marked) {
+            ESP_LOGI(TAG, "timing max_us wake=%" PRIu32 " prepare=%" PRIu32
+                     " dac=%" PRIu32 " post=%" PRIu32 " late_refills=%" PRIu32
+                     " late_before_dac=%" PRIu32 " late_at_dac=%" PRIu32
+                     " late_after_dac=%" PRIu32,
+                     stats->max_wake_us, stats->max_prepare_us, stats->max_dac_us,
+                     stats->max_post_us, stats->late_refills, stats->late_before_dac,
+                     stats->late_at_dac, stats->late_after_dac);
+        }
+        last_pwm_starts = laser.pwm_starts;
+        last_open_accepted = laser.open_accepted;
+        last_open_rejected = laser.open_rejected;
         last_bytes = bytes;
         last_frames = frames;
         last_replaced = replaced;
@@ -337,7 +421,7 @@ static void report_task(void *arg)
  * 
  * @param arg 
  */
-static void output_task(void *arg)
+static void IRAM_ATTR output_task(void *arg)
 {
     (void)arg;
     int actual_khz = 0;
@@ -370,7 +454,10 @@ static void output_task(void *arg)
     bool healthy = true;
 
     track_frame_t frame = {0};
-    galvo_point_t last_point = { DAC8562_CENTER_CODE, DAC8562_CENTER_CODE };
+    galvo_point_t last_point = { .x = DAC8562_CENTER_CODE, .y = DAC8562_CENTER_CODE };
+    bool track_light = true;
+    bool open_after_wait = false;
+    uint32_t wait_started = 0, wait_us = 0;
     bool last_point_valid = true;
     uint16_t point_index = 0, cache_start = 0, cached = 0;
     bool first_point = false;
@@ -398,6 +485,7 @@ static void output_task(void *arg)
         if (ticks == 0) {
             continue;
         }
+        const uint32_t awake = time_us();
         seen_alarm = current_alarm;
 
         uint32_t missed = ticks - 1;
@@ -416,6 +504,7 @@ static void output_task(void *arg)
         have_alarm = true;
 
         const bool was_scanning = frame.count > 1;
+        const galvo_timing_t previous_timing = frame.timing;
 
         //如果拿到新帧，重置点索引、缓存标记，标记这是本帧第一个点（用来算端到端延迟）
         if (take_pending(&frame)) {
@@ -425,42 +514,127 @@ static void output_task(void *arg)
             point_index = 0;
             cached = 0;
             first_point = true;
+            if (previous_timing.marked || frame.timing.marked || !track_light) {
+                // 等待必须从实际关光之后算。切回旧帧时沿用离开的新帧延时。
+                if (!frame.timing.marked) {
+                    frame.timing.on_ticks = previous_timing.on_ticks;
+                    frame.timing.off_ticks = previous_timing.off_ticks;
+                }
+                if (track_light) {
+                    set_track_light(stats, false);
+                }
+                track_light = false;
+                open_after_wait = false;
+                wait_started = time_us();
+                wait_us = frame.timing.off_ticks * PERIOD_US;
+            }
         }
 
-        galvo_point_t point = { DAC8562_CENTER_CODE, DAC8562_CENTER_CODE };
+        const bool synchronized = previous_timing.marked || frame.timing.marked;
+        if (missed && synchronized && healthy) {
+            protect_laser(stats, PROTECT_MISSED);
+            healthy = false;
+        }
 
-        //取点 + 缓存预取
-        if (frame.count > 0) {
-            //当前点不在缓存范围内，一次性拷贝一批点到片上 `point_cache`，减少频繁访问 SPIRAM
-            if (cached == 0 || point_index < cache_start ||point_index >= cache_start + cached) {
-                cache_start = point_index;
-                const uint16_t available = frame.count - point_index;
-                cached = available < CACHE_POINTS ? available : CACHE_POINTS;
-                memcpy(point_cache, frame.points + cache_start, cached * sizeof(point));
+        const bool waiting = wait_us != 0 && time_us() - wait_started < wait_us;
+        const bool timing_hold = waiting || open_after_wait;
+        if (!waiting && open_after_wait) {
+            // 开光拍只切换门控，下一拍才移动，留足起始点的正常停留时间。
+            open_after_wait = false;
+            wait_us = 0;
+            set_track_light(stats, true);
+            track_light = true;
+        } else if (!waiting) {
+            wait_us = 0;
+        }
+
+        galvo_point_t point = { .x = DAC8562_CENTER_CODE, .y = DAC8562_CENTER_CODE };
+
+        bool refilled = false;
+        if (!timing_hold && frame.count > 0) {
+            if (frame.timing.marked) {
+                // 逐点读取，让硬件 cache 随扫描推进，避免单拍承担整批 PSRAM 拷贝。
+                point = frame.points[point_index];
+            } else {
+                if (cached == 0 || point_index < cache_start ||
+                    point_index >= cache_start + cached) {
+                    cache_start = point_index;
+                    const uint16_t available = frame.count - point_index;
+                    cached = available < CACHE_POINTS ? available : CACHE_POINTS;
+                    memcpy(point_cache, frame.points + cache_start, cached * sizeof(point));
+                    refilled = true;
+                }
+                point = point_cache[point_index - cache_start];
             }
-            point = point_cache[point_index - cache_start];
         }
         // DAC 保持已锁存的电压，回中和单点停留不必反复发送同一组 SPI 帧。
         // 多点扫描仍逐拍发送，即使相邻点相同也保留原有的停留时序。
         //如果是多点扫描（`count>1`）：哪怕坐标不变，也要发 DAC，保证时序、停留时间严格符合节拍
         //如果是单点、并且坐标没变、上一次有效：不写 SPI，标记为 `held`，节省 SPI 带宽；
         //如果上次 DAC 出错无效，强制重写。
-        const bool write_dac = frame.count > 1 || !last_point_valid ||point.x != last_point.x || point.y != last_point.y;
+        const bool write_dac = !timing_hold && (frame.count > 1 || !last_point_valid ||
+            point.x != last_point.x || point.y != last_point.y);
         //输出 + 健康判断
+        const uint32_t before_dac = synchronized && write_dac ? time_us() : awake;
         err = write_dac ? dac8562_write_xy(point.x, point.y) : ESP_OK;
         const uint32_t submit = time_us();
-        const uint32_t completion = submit - alarm;
+        uint32_t done = submit;
+        if (err == ESP_OK && !timing_hold) {
+            // 标记只决定从当前点出发的线段。末点和单点始终关光。
+            const bool want_light = !frame.timing.marked ||
+                (point_index + 1 < frame.count && (point.flags & GALVO_POINT_LIGHT));
+            if (want_light != track_light) {
+                if (want_light && frame.timing.on_ticks != 0) {
+                    open_after_wait = true;
+                    wait_started = submit;
+                    wait_us = frame.timing.on_ticks * PERIOD_US;
+                } else {
+                    set_track_light(stats, want_light);
+                    track_light = want_light;
+                    done = time_us();
+                    if (!want_light) {
+                        wait_started = done;
+                        wait_us = frame.timing.off_ticks * PERIOD_US;
+                    }
+                }
+            }
+        }
+        const uint32_t completion = done - alarm;
+        if (synchronized) {
+            const uint32_t wake_us = awake - alarm;
+            const uint32_t prepare_us = (write_dac ? before_dac : submit) - awake;
+            const uint32_t dac_us = write_dac ? submit - before_dac : 0;
+            const uint32_t post_us = done - submit;
+            if (wake_us > stats->max_wake_us) stats->max_wake_us = wake_us;
+            if (prepare_us > stats->max_prepare_us) stats->max_prepare_us = prepare_us;
+            if (dac_us > stats->max_dac_us) stats->max_dac_us = dac_us;
+            if (post_us > stats->max_post_us) stats->max_post_us = post_us;
+            if (err == ESP_OK && completion >= PERIOD_US) {
+                if (refilled) ++stats->late_refills;
+                if (wake_us + prepare_us >= PERIOD_US) {
+                    ++stats->late_before_dac;
+                } else if (submit - alarm >= PERIOD_US) {
+                    ++stats->late_at_dac;
+                } else {
+                    ++stats->late_after_dac;
+                }
+            }
+        }
+        if (err == ESP_OK && synchronized && completion >= PERIOD_US && healthy) {
+            protect_laser(stats, PROTECT_DEADLINE);
+            healthy = false;
+        }
         if (err != ESP_OK) {
             //SPI 出错：标记 `last_point_valid = false`，统计 `spi_errors`；如果之前是健康状态，立刻 `laser_ctrl_set_ready(false)`，触发激光关断保护；
             last_point_valid = false;
             ++stats->spi_errors;
             if (healthy) {
-                laser_ctrl_set_ready(false);
+                protect_laser(stats, PROTECT_SPI);
                 healthy = false;
             }
         } else {
             //恢复正常并且没有漏拍、周期满足：恢复 `laser_ctrl_set_ready(true)`，激光允许开启
-            if (!healthy && missed == 0 && completion < PERIOD_US) {
+            if (!healthy && !timing_hold && missed == 0 && completion < PERIOD_US) {
                 laser_ctrl_set_ready(true);
                 healthy = true;
             }
@@ -477,7 +651,7 @@ static void output_task(void *arg)
             if (completion >= PERIOD_US) {
                 ++stats->deadline;
             }
-            if (frame.count > 1 && have_submit) {
+            if (write_dac && frame.count > 1 && have_submit) {
                 const uint32_t period = submit - previous_submit;
                 const uint32_t deviation = period >= PERIOD_US
                     ? period - PERIOD_US : PERIOD_US - period;
@@ -486,11 +660,11 @@ static void output_task(void *arg)
                     stats->max_period_us = period;
                 }
             }
-            if (frame.count > 1) {
+            have_submit = write_dac && frame.count > 1;
+            if (have_submit) {
                 previous_submit = submit;
-                have_submit = true;
             }
-            if (first_point) {
+            if (!timing_hold && first_point) {
                 const uint32_t latency = submit - frame.received_us;
                 increment_bin(stats->latency, LATENCY_BINS, latency);
                 if (latency > stats->max_latency_us) {
@@ -498,7 +672,7 @@ static void output_task(void *arg)
                 }
                 first_point = false;
             }
-            if (frame.count > 0 && ++point_index == frame.count) {
+            if (!timing_hold && frame.count > 0 && ++point_index == frame.count) {
                 point_index = 0;
             }
         }
@@ -526,7 +700,7 @@ static void output_task(void *arg)
             late_in_window = 0;
             overload_start = submit;
             if (healthy) {
-                laser_ctrl_set_ready(false);
+                protect_laser(stats, idle_starved ? PROTECT_IDLE : PROTECT_OVERLOAD);
                 healthy = false;
             }
             //主动让出 CPU，给 idle 任务跑，防止看门狗或者系统彻底锁死；
@@ -538,6 +712,9 @@ static void output_task(void *arg)
             output_stats_t *next;
             if (xQueueReceive(stats_free, &next, 0) == pdPASS) {
                 stats->window_us = submit - window_start;
+                stats->marked = frame.timing.marked;
+                stats->point_count = frame.count;
+                next->last_protection = stats->last_protection;
                 window_start = submit;
                 xQueueSend(stats_ready, &stats, 0);
                 stats = next;

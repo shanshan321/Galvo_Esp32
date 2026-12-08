@@ -1,6 +1,7 @@
 """将轨迹 HEX 文本解码为一个二进制坐标帧，通过应用 USB CDC 发送。"""
 
 import argparse
+from binascii import crc_hqx
 from pathlib import Path
 import struct
 import time
@@ -13,8 +14,21 @@ def read_xy_frame(path):
     if len(frame) < 4:
         raise ValueError("缺少坐标帧头")
     header, count = struct.unpack_from(">HH", frame)
-    if header != 0xFFFF or not 1 <= count <= 25000:
-        raise ValueError("坐标帧必须以 FF FF 开头，点数范围为 1～25000")
+    if header != 0xFFFF:
+        raise ValueError("坐标帧必须以 FF FF 开头")
+    if count == 0xFFFE:
+        if len(frame) < 10:
+            raise ValueError("逐点出光帧头或 CRC 不完整")
+        count = struct.unpack_from(">H", frame, 4)[0]
+        if not 1 <= count <= 25000 or len(frame) != 10 + 5 * count:
+            raise ValueError("逐点出光帧要求 1～25000 点，每点 5 字节")
+        if any(flag > 1 for flag in frame[12:-2:5]):
+            raise ValueError("逐点出光标记只允许 00 或 01")
+        if crc_hqx(frame[2:-2], 0xFFFF) != int.from_bytes(frame[-2:], "big"):
+            raise ValueError("逐点出光帧 CRC 错误")
+        return frame, count
+    if not 1 <= count <= 25000:
+        raise ValueError("点数范围为 1～25000")
     expected = 4 + 4 * count
     if len(frame) != expected:
         raise ValueError(f"帧长度不符：{count} 个点需要 {expected} 字节，实际 {len(frame)} 字节")

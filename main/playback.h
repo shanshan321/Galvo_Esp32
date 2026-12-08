@@ -16,5 +16,5 @@
 // 初始化三块轨迹缓冲并创建输出任务。此后仅 USB 接收任务调用收帧接口。
 esp_err_t playback_start(void);
 galvo_point_t *playback_write_buffer(void);
-galvo_point_t *playback_publish(uint16_t count, uint32_t received_us);
+galvo_point_t *playback_publish(uint16_t count, uint32_t received_us, galvo_timing_t timing);
 void playback_record_rx(size_t bytes);

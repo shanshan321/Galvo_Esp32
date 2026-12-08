@@ -12,6 +12,9 @@
 
 #include "driver/spi_master.h"
 #include "esp_rom_sys.h"
+#include "esp_attr.h"
+#include "esp_cpu.h"
+#include "hal/spi_ll.h"
 
 //SPI引脚定义
 enum {
@@ -22,9 +25,11 @@ enum {
     DAC_ENABLE_REFERENCE = 0x38,
     DAC_BUFFER_X = 0x00,
     DAC_WRITE_Y_UPDATE_BOTH = 0x11,
+    DAC_SPI_TIMEOUT_US = 8,
 };
 
 static spi_device_handle_t dac;
+static uint32_t spi_timeout_cycles;
 
 /**
  * @brief SPI发送数据
@@ -33,7 +38,7 @@ static spi_device_handle_t dac;
  * @param value 
  * @return esp_err_t 
  */
-static esp_err_t dac_write(uint8_t command, uint16_t value)
+static esp_err_t dac_init_write(uint8_t command, uint16_t value)
 {
     // SYNC 由硬件片选驱动，每条命令独立占 24 个时钟。
     spi_transaction_t transaction = {
@@ -44,6 +49,34 @@ static esp_err_t dac_write(uint8_t command, uint16_t value)
     return spi_device_polling_transmit(dac, &transaction);
 }
 
+// 初始化事务已配置 24 位 MOSI、时钟模式和硬件片选。SPI2 始终由本任务
+// 独占，播放时复用配置，只更新发送寄存器并等待完成。
+static esp_err_t IRAM_ATTR dac_write(uint8_t command, uint16_t value)
+{
+    spi_dev_t *const hw = SPI_LL_GET_HW(SPI2_HOST);
+    if (hw->cmd.update || spi_ll_get_running_cmd(hw)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    const uint8_t tx[4] = { command, value >> 8, value & 0xff, 0 };
+    const uint32_t start = esp_cpu_get_cycle_count();
+    spi_ll_clear_int_stat(hw);
+    spi_ll_write_buffer(hw, tx, 24);
+    hw->cmd.update = 1;
+    while (hw->cmd.update) {
+        if (esp_cpu_get_cycle_count() - start >= spi_timeout_cycles) {
+            return ESP_ERR_TIMEOUT;
+        }
+    }
+    spi_ll_user_start(hw);
+    while (!spi_ll_usr_is_done(hw) || spi_ll_get_running_cmd(hw)) {
+        if (esp_cpu_get_cycle_count() - start >= spi_timeout_cycles) {
+            return ESP_ERR_TIMEOUT;
+        }
+    }
+    return ESP_OK;
+}
+
 /**
  * @brief DACxy双通道输出
  * 
@@ -51,7 +84,7 @@ static esp_err_t dac_write(uint8_t command, uint16_t value)
  * @param y 
  * @return esp_err_t 
  */
-esp_err_t dac8562_write_xy(uint16_t x, uint16_t y)
+esp_err_t IRAM_ATTR dac8562_write_xy(uint16_t x, uint16_t y)
 {
     esp_err_t err = dac_write(DAC_BUFFER_X, x);
     if (err != ESP_OK) {
@@ -116,10 +149,11 @@ esp_err_t dac8562_init(int *actual_clock_khz)
     if (err != ESP_OK) {
         goto remove_device;
     }
-    err = dac_write(DAC_RESET, 0x0001);
+    spi_timeout_cycles = DAC_SPI_TIMEOUT_US * esp_rom_get_cpu_ticks_per_us();
+    err = dac_init_write(DAC_RESET, 0x0001);
     if (err == ESP_OK) {
         esp_rom_delay_us(1);
-        err = dac_write(DAC_ENABLE_REFERENCE, 0x0001);
+        err = dac_init_write(DAC_ENABLE_REFERENCE, 0x0001);
     }
     if (err == ESP_OK) {
         // DAC 复位输出零码，内部参考稳定后成对写入中点码。

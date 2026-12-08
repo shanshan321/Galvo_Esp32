@@ -117,10 +117,50 @@ static int verify_brightness(void)
     return 0;
 }
 
+static int verify_marked_frames(void)
+{
+    frame_parser_t parser;
+    uint8_t marked[] = {
+        0xff, 0xff, 0xff, 0xfe, 0, 2, 1, 2,
+        0x80, 0, 0x80, 0, 1, 0x81, 0, 0x80, 0, 0, 0x68, 0x32
+    };
+    const uint8_t legacy[] = {0xff, 0xff, 0, 1, 0x12, 0x34, 0x56, 0x78};
+    frame_parser_reset(&parser, points);
+    for (size_t i = 0; i < sizeof(marked) - 1; ++i) {
+        CHECK(frame_parser_byte(&parser, marked[i]) == 0);
+    }
+    CHECK(frame_parser_byte(&parser, marked[sizeof(marked) - 1]) == 2);
+    CHECK(parser.timing.marked && parser.timing.on_ticks == 1 && parser.timing.off_ticks == 2);
+    CHECK(points[0].x == 0x8000 && points[0].y == 0x8000 && points[0].flags == 1);
+    CHECK(points[1].x == 0x8100 && points[1].y == 0x8000 && points[1].flags == 0);
+
+    marked[sizeof(marked) - 1] ^= 1;
+    for (size_t i = 0; i < sizeof(marked); ++i) {
+        CHECK(frame_parser_byte(&parser, marked[i]) == 0);
+    }
+    // 即使 CRC 正确，保留位非零也要丢弃整帧。
+    marked[12] = 3;
+    marked[18] = 0xe3;
+    marked[19] = 0x72;
+    for (size_t i = 0; i < sizeof(marked); ++i) {
+        CHECK(frame_parser_byte(&parser, marked[i]) == 0);
+    }
+    CHECK(feed(&parser, legacy, sizeof(legacy)) == 1);
+    CHECK(!parser.timing.marked && points[0].flags == 0);
+
+    CHECK(feed(&parser, marked, 15) == 0);
+    frame_parser_reset(&parser, points);
+    CHECK(feed(&parser, legacy, sizeof(legacy)) == 1);
+    CHECK(!parser.timing.marked);
+    return 0;
+}
+
 int main(void)
 {
     const int frames = verify_frames();
     if (frames != 0) return frames;
     const int laser = verify_laser_commands();
-    return laser != 0 ? laser : verify_brightness();
+    if (laser != 0) return laser;
+    const int brightness = verify_brightness();
+    return brightness != 0 ? brightness : verify_marked_frames();
 }
