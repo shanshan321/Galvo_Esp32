@@ -18,3 +18,5 @@ esp_err_t playback_start(void);
 galvo_point_t *playback_write_buffer(void);
 galvo_point_t *playback_publish(uint16_t count, uint32_t received_us, galvo_timing_t timing);
 void playback_record_rx(size_t bytes);
+// 最近一次成功提交的 DAC 指令，X 在高 16 位。
+uint32_t playback_last_xy(void);

@@ -116,6 +116,13 @@ static volatile uint32_t alarm_sequence;
 static volatile uint32_t idle1_sequence;
 static galvo_point_t point_cache[CACHE_POINTS];                             //片上小缓存，预取点，降低 PSRAM 抖动。
 
+static atomic_uint last_xy;
+
+uint32_t playback_last_xy(void)
+{
+    return atomic_load_explicit(&last_xy, memory_order_relaxed);
+}
+
 static uint32_t time_us(void)
 {
     return (uint32_t)esp_timer_get_time();
@@ -167,7 +174,9 @@ galvo_point_t *playback_publish(uint16_t count, uint32_t received_us, galvo_timi
     portEXIT_CRITICAL(&frame_lock);
 
     //计数 +1，返回新 `filling` 给解析器，准备写下一帧
-    atomic_fetch_add_explicit(&published_frames, 1, memory_order_relaxed);
+    if (count != 0) {
+        atomic_fetch_add_explicit(&published_frames, 1, memory_order_relaxed);
+    }
 
     if (replaced) {
         atomic_fetch_add_explicit(&replaced_frames, 1, memory_order_relaxed);
@@ -449,6 +458,7 @@ static void IRAM_ATTR output_task(void *arg)
     }
 
     //初始状态标记激光就绪
+    atomic_store(&last_xy, ((uint32_t)DAC8562_CENTER_CODE << 16) | DAC8562_CENTER_CODE);
     laser_ctrl_set_ready(true);
 
     bool healthy = true;
@@ -513,8 +523,15 @@ static void IRAM_ATTR output_task(void *arg)
             }
             point_index = 0;
             cached = 0;
-            first_point = true;
-            if (previous_timing.marked || frame.timing.marked || !track_light) {
+            first_point = frame.count != 0;
+            if (frame.count == 0) {
+                // 内部停止帧取消所有待执行的出光和移动，保持最后一次成功提交的位置。
+                open_after_wait = false;
+                wait_us = 0;
+                have_submit = false;
+                set_track_light(stats, true);
+                track_light = true;
+            } else if (previous_timing.marked || frame.timing.marked || !track_light) {
                 // 等待必须从实际关光之后算。切回旧帧时沿用离开的新帧延时。
                 if (!frame.timing.marked) {
                     frame.timing.on_ticks = previous_timing.on_ticks;
@@ -548,7 +565,7 @@ static void IRAM_ATTR output_task(void *arg)
             wait_us = 0;
         }
 
-        galvo_point_t point = { .x = DAC8562_CENTER_CODE, .y = DAC8562_CENTER_CODE };
+        galvo_point_t point = last_point;
 
         bool refilled = false;
         if (!timing_hold && frame.count > 0) {
@@ -640,6 +657,7 @@ static void IRAM_ATTR output_task(void *arg)
             }
             if (write_dac) {
                 last_point = point;
+                atomic_store_explicit(&last_xy, ((uint32_t)point.x << 16) | point.y, memory_order_relaxed);
                 last_point_valid = true;
                 ++stats->writes;
             } else {

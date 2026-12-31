@@ -1,3 +1,9 @@
+#include "control.h"
+#include "camera_uart.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "tusb.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "frame_parser.h"
@@ -18,6 +24,93 @@ enum { RX_CHUNK = 512, PARTIAL_TIMEOUT_US = 250000 };
 static frame_parser_t parser;
 static int64_t last_rx_us;
 static uint8_t rx_data[RX_CHUNK];
+
+// 仅 CDC 回调修改状态。应答排队，相机逐帧通知发送任务。
+static control_state_t control;
+static QueueHandle_t replies;
+static QueueHandle_t snapshots, samples;
+static TaskHandle_t sender;
+
+static void camera_received(const link41_sample_t *sample)
+{
+    control_state_t state;
+    if (xQueuePeek(snapshots, &state, 0) != pdPASS || state.mode != MODE_TRACK) return;
+    if (xQueueSend(samples, sample, 0) != pdPASS) {
+        link41_sample_t dropped;
+        xQueueReceive(samples, &dropped, 0);
+        xQueueSend(samples, sample, 0);
+    }
+    if (sender) xTaskNotifyGive(sender);
+}
+
+static void make_reply(const control_state_t *state, const control_request_t *req,
+                       uint8_t result, const link41_sample_t *camera, uint8_t *packet)
+{
+    const laser_ctrl_status_t laser = laser_ctrl_get_status();
+    const uint8_t flags = (laser.ready ? 1 : 0) | (laser.enabled ? 2 : 0) |
+        (laser.track_light ? 4 : 0);
+    control_reply(state, req, result, flags, laser.brightness, playback_last_xy(), camera, packet);
+}
+
+static void process_control(void)
+{
+    const uint8_t previous = control.mode;
+    uint8_t result = control_apply(&control, &parser.request);
+    const link41_sample_t before = camera_latest();
+    if (result == RESULT_OK && parser.request.opcode == CMD_WINDOW &&
+        !camera_send_window(control.window_packet)) result = RESULT_UART;
+    if (control.mode != previous) {
+        laser_ctrl_apply_command(false);
+        // 同一条发布通道保证新轨迹与停止帧有序交接，旧轨迹不会自动恢复。
+        parser.points = playback_publish(0, (uint32_t)esp_timer_get_time(), (galvo_timing_t){0});
+    }
+    xQueueOverwrite(snapshots, &control);
+    if (control.mode != previous) xQueueReset(samples);
+    uint8_t packet[STATUS_SIZE];
+    make_reply(&control, &parser.request, result, &before, packet);
+    if (parser.request.opcode == CMD_RAW && result == RESULT_OK) {
+        if (!camera_raw(packet + 6)) {
+            packet[6] = RESULT_NO_DATA;
+        } else if (LINK41_SIZE == 19) {
+            for (unsigned i = 25; i < 38; ++i) packet[i] = 0;
+        }
+        uint16_t crc = frame_crc(packet + 2, 36);
+        packet[38] = crc >> 8;
+        packet[39] = crc;
+    }
+    xQueueSend(replies, packet, 0);
+    if (sender) xTaskNotifyGive(sender);
+}
+
+static void status_task(void *arg)
+{
+    (void)arg;
+    uint8_t packet[STATUS_SIZE];
+    control_request_t report = {0};
+    control_state_t state;
+    link41_sample_t sample;
+    for (;;) {
+        if (!uxQueueMessagesWaiting(replies) && !uxQueueMessagesWaiting(samples)) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+        if (!tud_mounted() || tud_cdc_n_write_available(0) < STATUS_SIZE) {
+            vTaskDelay(1);
+            while (uxQueueMessagesWaiting(samples) > 1) xQueueReceive(samples, &sample, 0);
+            continue;
+        }
+        if (xQueueReceive(replies, packet, 0) != pdPASS) {
+            if (xQueueReceive(samples, &sample, 0) != pdPASS ||
+                xQueuePeek(snapshots, &state, 0) != pdPASS || state.mode != MODE_TRACK) continue;
+            link41_expire(&sample, esp_timer_get_time());
+            if (!sample.online) continue;
+            make_reply(&state, &report, RESULT_OK, &sample, packet);
+            ++report.seq;
+        }
+        tud_cdc_n_write(0, packet, STATUS_SIZE);
+        tud_cdc_n_write_flush(0);
+    }
+}
 
 
 /**
@@ -59,8 +152,15 @@ static void cdc_rx(int port, cdcacm_event_t *event)
             const uint16_t result = frame_parser_byte(&parser, rx_data[i]);
 
             //`FRAME_LASER_ON` / `FRAME_LASER_OFF`：激光开关命令
-            if (result == FRAME_LASER_ON || result == FRAME_LASER_OFF) {
-                laser_ctrl_apply_command(result == FRAME_LASER_ON);
+            if (result == FRAME_CONTROL) {
+                process_control();
+            } else if (result == FRAME_LASER_OFF) {
+                laser_ctrl_apply_command(false);
+            } else if (control.mode != MODE_DRAW) {
+                // 跟踪与待机只接受控制帧和全局关光。
+                continue;
+            } else if (result == FRAME_LASER_ON) {
+                laser_ctrl_apply_command(true);
             } else if (result == FRAME_LASER_BRIGHTNESS) {
                 laser_ctrl_set_brightness(parser.brightness);
             } else if (result > 0) {//解析出一个有效的振镜点帧，`result` 是帧长度或标记
@@ -99,6 +199,7 @@ static void usb_event(tinyusb_event_t *event, void *arg)
 {
     (void)arg;
     if (event->id == TINYUSB_EVENT_DETACHED) {
+        xQueueReset(replies);
         clear_partial_frame();
     }
 }
@@ -109,8 +210,14 @@ static void usb_event(tinyusb_event_t *event, void *arg)
  */
 void app_main(void)
 {
+    control_init(&control);
+    replies = xQueueCreate(16, STATUS_SIZE);
+    snapshots = xQueueCreate(1, sizeof(control_state_t));
+    samples = xQueueCreate(8, sizeof(link41_sample_t));
+    ESP_ERROR_CHECK(samples && replies && snapshots ? ESP_OK : ESP_ERR_NO_MEM);
     //初始化激光器
     ESP_ERROR_CHECK(laser_ctrl_init());
+    ESP_ERROR_CHECK(camera_uart_start(camera_received));
     //分配轨迹缓冲，创建输出任务
     ESP_ERROR_CHECK(playback_start());
     //初始化解析状态
@@ -134,5 +241,7 @@ void app_main(void)
     //初始化CDC
     ESP_ERROR_CHECK(tinyusb_cdcacm_init(&cdc));
 
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(status_task, "cdc_status", 3072, NULL, 2,
+                                            &sender, 0) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_LOGI("galvo", "Native USB CDC ready; logs on UART0");
 }

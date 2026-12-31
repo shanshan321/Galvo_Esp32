@@ -15,6 +15,7 @@ enum parser_state {
     HEADER_SECOND,  // 已经收到一个 FF，等第二个 FF
     COUNT_HIGH,     // count 高字节
     COUNT_LOW,      // count 低字节
+    CONTROL_BODY, CONTROL_CRC_HIGH, CONTROL_CRC_LOW,
     MARKED_COUNT_HIGH, MARKED_COUNT_LOW, MARKED_ON_TICKS, MARKED_OFF_TICKS,
     MARKED_FLAGS, MARKED_CRC_HIGH, MARKED_CRC_LOW,
     COORDINATES,    // 收集单个点的 4 字节 XY
@@ -43,6 +44,15 @@ static uint16_t crc16_byte(uint16_t crc, uint8_t byte)
     crc ^= (uint16_t)byte << 8;
     for (unsigned i = 0; i < 8; ++i) {
         crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+    }
+    return crc;
+}
+
+uint16_t frame_crc(const uint8_t *data, size_t size)
+{
+    uint16_t crc = UINT16_MAX;
+    while (size--) {
+        crc = crc16_byte(crc, *data++);
     }
     return crc;
 }
@@ -92,6 +102,9 @@ uint16_t frame_parser_byte(frame_parser_t *parser, uint8_t byte)
         } else if (parser->count == 0) {
             // 点数 0 不属于坐标协议，后接固定标记与命令校验。
             parser->state = LASER_MAGIC_L;
+        } else if (parser->count == CONTROL_TYPE) {
+            parser->crc = crc16_byte(crc16_byte(UINT16_MAX, CONTROL_TYPE >> 8), byte);
+            parser->state = CONTROL_BODY;
         } else if (parser->count == GALVO_MARKED_FRAME) {
             parser->timing.marked = true;
             parser->invalid_flags = false;
@@ -104,6 +117,20 @@ uint16_t frame_parser_byte(frame_parser_t *parser, uint8_t byte)
             parser->state = byte == 0xff ? HEADER_SECOND : HEADER_FIRST;
         }
         break;
+    case CONTROL_BODY:
+        ((uint8_t *)&parser->request)[parser->data_bytes++] = byte;
+        parser->crc = crc16_byte(parser->crc, byte);
+        if (parser->data_bytes == sizeof(parser->request)) {
+            parser->state = CONTROL_CRC_HIGH;
+        }
+        break;
+    case CONTROL_CRC_HIGH:
+        parser->received_crc = (uint16_t)byte << 8;
+        parser->state = CONTROL_CRC_LOW;
+        break;
+    case CONTROL_CRC_LOW:
+        parser->state = HEADER_FIRST;
+        return (parser->received_crc | byte) == parser->crc ? FRAME_CONTROL : 0;
     case MARKED_COUNT_HIGH:
         parser->count = (uint16_t)byte << 8;
         parser->crc = crc16_byte(parser->crc, byte);

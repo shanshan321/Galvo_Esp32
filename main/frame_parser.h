@@ -19,7 +19,7 @@
 
 
 //`UINT16_MAX` 就是 `0xFFFF`。- `FRAME_LASER_ON = 0xFFFE` `FRAME_LASER_OFF = 0xFFFF`
-enum { FRAME_LASER_BRIGHTNESS = UINT16_MAX - 2, FRAME_LASER_ON = UINT16_MAX - 1, FRAME_LASER_OFF = UINT16_MAX };
+enum { FRAME_CONTROL = UINT16_MAX - 3, FRAME_LASER_BRIGHTNESS = UINT16_MAX - 2, FRAME_LASER_ON = UINT16_MAX - 1, FRAME_LASER_OFF = UINT16_MAX };
 
 enum { GALVO_MARKED_FRAME = 0xfffe, GALVO_POINT_LIGHT = 1 };
 
@@ -28,6 +28,15 @@ typedef struct {
     uint8_t on_ticks;
     uint8_t off_ticks;
 } galvo_timing_t;
+
+enum { CONTROL_TYPE = 0xfd01, CONTROL_DATA_SIZE = 16 };
+typedef struct {
+    uint8_t opcode;
+    uint8_t seq;
+    uint8_t data[CONTROL_DATA_SIZE];
+} control_request_t;
+
+uint16_t frame_crc(const uint8_t *data, size_t size);
 
 //振镜点结构体
 typedef struct {
@@ -45,6 +54,7 @@ typedef struct {
     uint8_t data_bytes;         // 在 xy[4] 里已经收到多少字节
     uint8_t xy[4];              // 临时缓存：单个点 4 字节原始数据
     galvo_timing_t timing;
+    control_request_t request;
     uint16_t crc;
     uint16_t received_crc;
     bool invalid_flags;
@@ -67,6 +77,6 @@ void frame_parser_reset(frame_parser_t *parser, galvo_point_t *points);
  * @param parser 
  * @param byte 
  * @return uint16_t 
- * @note// 返回 0 表示没有完整消息，1～GALVO_MAX_POINTS 表示坐标点数，另有三个激光事件。仅坐标帧需要发布并切换可写缓冲。
+ * @note// 返回 0 表示没有完整消息，1～GALVO_MAX_POINTS 表示坐标点数，另有三个激光事件和控制请求。仅坐标帧需要发布并切换可写缓冲。
  */
 uint16_t frame_parser_byte(frame_parser_t *parser, uint8_t byte);
